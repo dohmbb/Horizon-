@@ -139,7 +139,7 @@ class FeedRecovery:
                 if b:
                     out[venue]=b
                     if market:self.last_pm_ts=b.exchange_ts
-                    if b.source=="rest":details[venue]="REST recovery active; stream reconnecting"
+                    if b.source=="rest":details[venue]="REST recovery active; "+(errors.get(venue) or "stream reconnecting")
                 else:
                     details[venue]=(errors.get(venue) or "No fresh stream book") + (
                         "; "+self.errors[venue] if venue in self.errors else "; awaiting verified REST snapshot")

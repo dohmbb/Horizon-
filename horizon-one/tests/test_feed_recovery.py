@@ -25,6 +25,7 @@ class FeedRecoveryTests(unittest.TestCase):
         books,errors=self.r.snapshot(self.c)
         self.assertIs(books["Polymarket US"],b)
         self.assertIn("REST recovery active",errors["Polymarket US"])
+        self.assertIn("Socket timeout",errors["Polymarket US"])
         self.assertEqual(books["Polymarket US"].exchange_ts,T-1)
 
     def test_stream_recovery_no_regression(self):

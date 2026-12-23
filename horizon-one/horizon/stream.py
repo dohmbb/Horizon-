@@ -2,21 +2,28 @@
 Official handshake: https://docs.polymarket.us/api-reference/websocket/overview
 Full book updates are timestamped on actual receipt; heartbeats never mint quotes.
 """
-import base64,json,os,threading,time,uuid
+import json,os,threading,time,uuid
+from .live_account import CredentialFormatError,auth_headers as sign_headers
 from collections import deque
 from .feeds import Book,levels,epoch
 PATH="/v1/ws/markets"
 URI="wss://api.polymarket.us"+PATH
 
-def auth_headers():
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    key="".join(os.environ.get("POLYMARKET_US_KEY_ID","").split())
-    secret="".join(os.environ.get("POLYMARKET_US_SECRET_KEY","").split()).translate(str.maketrans("АВСЕНКМОРТХ","ABCEHKMOPTX"))
-    if not key or not secret:raise ValueError("Market data credentials unavailable")
-    private=Ed25519PrivateKey.from_private_bytes(base64.b64decode(secret,validate=True)[:32])
-    ts=str(int(time.time()*1000))
-    sig=base64.b64encode(private.sign((ts+"GET"+PATH).encode())).decode()
-    return {"X-PM-Access-Key":key,"X-PM-Timestamp":ts,"X-PM-Signature":sig}
+class MarketCredentialsUnavailable(ValueError):
+    """Safe diagnostic for missing or malformed market-only credentials."""
+
+def auth_headers(env=None):
+    env=os.environ if env is None else env
+    # Dedicated market-data credentials never configure the account or order runner.
+    # Accept the existing configuration on older installations, but never mix pairs.
+    dedicated=any(name in env for name in ("POLYMARKET_MARKET_KEY_ID","POLYMARKET_MARKET_SECRET_KEY"))
+    prefix="POLYMARKET_MARKET" if dedicated else "POLYMARKET_US"
+    key=env.get(prefix+"_KEY_ID","");secret=env.get(prefix+"_SECRET_KEY","")
+    if not key.strip() or not secret.strip():raise MarketCredentialsUnavailable("Market WebSocket credentials not configured")
+    try:
+        return {k:v for k,v in sign_headers(key,secret,"GET",PATH).items() if k.startswith("X-PM-")}
+    except CredentialFormatError:
+        raise MarketCredentialsUnavailable("Market WebSocket credentials malformed") from None
 
 def parse_message(message,contract,received):
     d=message.get("marketData") or message.get("market_data")
@@ -133,6 +140,13 @@ class MarketStream:
                                         last_exchange=b.exchange_ts;last_advance=time.monotonic()
                                     usable=True;backoff=1
                                     if self.wake:self.wake.set()
+            except MarketCredentialsUnavailable as ex:
+                # No handshake can succeed with missing/malformed credentials.
+                # Avoid rapid reconnect churn; one safe, explicit diagnostic.
+                with self.lock:
+                    if self.contract==c:self.error=str(ex)
+                if self.wake:self.wake.set()
+                self.stop_event.wait(30)
             except Exception as ex:
                 with self.lock:
                     if self.contract==c:self.error="Market stream "+safe_socket_error(ex)+" ["+wire+"]"
@@ -140,7 +154,8 @@ class MarketStream:
                 # The API reference uses numeric snake_case; the SDK has also
                 # used camelCase enums. Retry the alternate only on failure.
                 if not usable:wire="sdk" if wire=="documented" else "documented"
-                self.stop_event.wait(backoff);backoff=min(4,backoff*2)
+                status=getattr(getattr(ex,"response",None),"status_code",None)
+                self.stop_event.wait(30 if status in (401,403) else backoff);backoff=min(4,backoff*2)
 
 
 
