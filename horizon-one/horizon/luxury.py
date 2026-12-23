@@ -9,7 +9,7 @@ from .model import sweep_details
 from .luxury_quote_policy import RULES,active_rule,allowed_contract,qualifies,confirmation,theta_at,CONSENSUS_LANES
 from .storage import Postgres
 from . import luxury_echo_original as original
-from . import luxury_match,luxury_latency,luxury_readiness
+from . import luxury_match,luxury_latency,luxury_readiness,luxury_retention
 
 VERSION="luxury-1.0-paper"
 NAMES=("Dislocation","Echo Original","Echo Revised","Exhaustion","Curvature","Spread","Paradox","Clock","Consensus","Consensus Scaled","Consensus Medium","Consensus High","Consensus Ultra","Ultra Opportunity","Path")
@@ -146,6 +146,11 @@ class Store:
                     self.db.execute("CREATE TABLE IF NOT EXISTS luxury_observation_v1 (slug TEXT NOT NULL, event_ts DOUBLE PRECISION NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(slug,event_ts))")
                     self.db.execute("CREATE TABLE IF NOT EXISTS luxury_closed_v1 (event_id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
                     self.db.execute("CREATE TABLE IF NOT EXISTS "+LEASE_TABLE+" (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, expires DOUBLE PRECISION NOT NULL)")
+                # Additive retention schema migration; no trade or account rows changed.
+                if pg:
+                    self.db.execute("ALTER TABLE luxury_observation_v1 ADD COLUMN IF NOT EXISTS retention_kind TEXT NOT NULL DEFAULT 'legacy'")
+                elif "retention_kind" not in {r[1] for r in self.db.execute("PRAGMA table_info(luxury_observation_v1)").fetchall()}:
+                    self.db.execute("ALTER TABLE luxury_observation_v1 ADD COLUMN retention_kind TEXT NOT NULL DEFAULT 'legacy'")
                 row=self.db.execute("INSERT INTO "+LEASE_TABLE+" VALUES (1,?,"+self.db_now+"+?) ON CONFLICT(id) DO UPDATE SET owner=excluded.owner, expires=excluded.expires WHERE "+LEASE_TABLE+".expires<="+self.db_now+" RETURNING owner",(self.owner,LEASE_SECONDS)).fetchone()
                 if not row:
                     self.db.execute("ROLLBACK")
@@ -201,7 +206,7 @@ class Store:
                 changed=self.db.execute("UPDATE luxury_state_v1 SET payload=? WHERE id=1 AND "+field+"=? RETURNING id",(payload,self.previous)).fetchone()
             if not changed:raise OSError("Luxury ledger changed; reload required")
             for slug,ts,p in observations:
-                self.db.execute("INSERT INTO luxury_observation_v1 VALUES (?,?,?) ON CONFLICT DO NOTHING",(slug,ts,json.dumps(p,allow_nan=False)))
+                self.db.execute("INSERT INTO luxury_observation_v1 (slug,event_ts,payload,retention_kind) VALUES (?,?,?,?) ON CONFLICT DO NOTHING",(slug,ts,json.dumps(p,allow_nan=False),p.get("_retention_kind","minute")))
             for key,p in closed:
                 self.db.execute("INSERT INTO luxury_closed_v1 VALUES (?,?) ON CONFLICT DO NOTHING",(key,json.dumps(p,allow_nan=False)))
             self.db.execute("COMMIT")
@@ -535,10 +540,18 @@ def ultra_execution_budget(v,limit,now,policy):
 def quote_buy(book,budget,limit,now,quantity_cap=500,*,participation=.25):
     """Integer executable-depth fill with fees, at original limit or better."""
     q=int(budget/max(.01,limit))
+    # Requests above executable depth all sweep to the identical smaller quantity.
+    # Cap the search before iterating, preserving exact Decimal fees and fill result.
+    if not 0<=participation<=1:raise ValueError("Invalid quantity or participation")
+    depth_cap=0
+    for price,depth in book.asks:
+        if price>limit:break
+        if 0<price<1 and depth>0:depth_cap+=math.floor(depth*participation)
+    q=min(q,depth_cap)
     if quantity_cap is not None:q=min(quantity_cap,q)
-    else:q=min(q,sum(math.floor(depth*participation) for price,depth in book.asks if price<=limit))
+    theta=theta_at(now)
     for k in range(q,0,-1):
-        n,g,fee,_=sweep_details(book.asks,k,theta_at(now),participation=participation,limit=limit,side="BUY")
+        n,g,fee,_=sweep_details(book.asks,k,theta,participation=participation,limit=limit,side="BUY")
         if n and MIN_COST<=g+fee<=budget+1e-9:return n,g,fee
     return 0,0.,0.
 
@@ -868,10 +881,12 @@ def run(store):
     recovery={h:FeedRecovery(streams[h],spots,wake,market_only=(h==900)) for h in streams}
     contracts={h:None for h in streams};due={h:0 for h in streams};missing_since={h:None for h in streams};lookups={};resolutions={};retry={};last_saved=0.
     runner.start()
+    maintenance=luxury_retention.Maintenance(store.pg,snapshot) if store.pg else None
     try:
         with ThreadPoolExecutor(max_workers=4) as pool:
             while True:
                 now=time.time();wake.clear();observations=[];closed=[];markets=[];books={};errors={}
+                prior_decision=luxury_retention.decision_signature(s);prior_risk=luxury_retention.decision_signature(s,True);prior_trade=luxury_retention.trade_signature(s)
                 for h in streams:
                     c=contracts[h]
                     if c and now>=c.end:contracts[h]=None
@@ -948,16 +963,23 @@ def run(store):
                         if k[0]==slug:features.spots.pop(k)
                     for k in list(features.original.spots):
                         if k[0]==slug:features.original.spots.pop(k)
-                # Spot-only wakes need not rewrite the entire ledger at high
-                # frequency. New execution-book observations and closures are
-                # always persisted immediately, never held for the heartbeat.
-                if not observations and not closed and now-last_saved<1:
+                if maintenance:s["storage"]=maintenance.snapshot_status()
+                # The in-memory engine processes every observed event exactly as before.
+                # Only persistence is bounded: decision transitions, risk changes,
+                # first-minute quotes and closures commit immediately; quote-only
+                # mark/counter churn gets a one-second durable heartbeat.
+                decision=prior_decision!=luxury_retention.decision_signature(s)
+                trade=prior_trade!=luxury_retention.trade_signature(s) or bool(closed)
+                risk=prior_risk!=luxury_retention.decision_signature(s,True)
+                observations=luxury_retention.retain(observations,decision,trade)
+                if not observations and not closed and not decision and not risk and now-last_saved<1:
                     wake.wait(1.);continue
                 store.save(s,observations,closed)
                 last_saved=now;publish(s)
                 # Event-driven wake; no unconditional 250ms execution sleep.
                 wake.wait(1.)
     finally:
+        if maintenance:maintenance.stop()
         runner.shutdown()
         for source in [*recovery.values(),*streams.values(),spots]:
             source.stop()

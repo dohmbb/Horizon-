@@ -275,6 +275,22 @@ def serve(path,port,postgres_url=None):
             elif url.path=="/api/horizon/research15":
                 from .research15 import snapshot
                 data=json.dumps(snapshot(),allow_nan=False).encode();ctype="application/json"
+            elif url.path=="/api/horizon/market-health":
+                from .luxury import dashboard_snapshot
+                state=dashboard_snapshot(postgres_url,compact=True);now=time.time()
+                heartbeat=state.get("last_tick") or 0
+                feeds={}
+                for h in ("900","3600"):
+                    m=state.get("markets",{}).get(h) or {};event=m.get("event")
+                    age=now-event if isinstance(event,(int,float)) else None
+                    feeds[h]={"source":m.get("source"),"quote_age_ms":round(age*1000,1) if age is not None else None,
+                              "fresh":age is not None and -2<=age<=8 and m.get("start",0)<=now<m.get("end",0)}
+                fresh=0<=now-heartbeat<=12 and all(m["fresh"] for m in feeds.values())
+                streaming=fresh and all(m["source"]=="stream" for m in feeds.values())
+                health={"status":"ok" if streaming else "degraded","worker_role":state.get("worker_role"),"heartbeat_age":now-heartbeat,
+                        "markets":feeds,"errors":state.get("feeds",{}),"storage":state.get("storage",{}),"runner_latency":state.get("runner_latency",{})}
+                data=json.dumps(health,allow_nan=False,separators=(",",":")).encode()
+                self.send_response(200 if streaming else 503);self.send_header("Content-Type","application/json");self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data);return
             elif url.path=="/api/healthz":
                 data=b'{"status":"ok","service":"horizon-six","mode":"paper","market_seconds":3600}';ctype="application/json"
             elif url.path=="/api/horizon/data-diagnostics":

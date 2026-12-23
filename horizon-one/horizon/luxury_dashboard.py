@@ -4,7 +4,7 @@ ACCOUNT = ("cash","realized","fees","positions","pending","history","signals",
            "mode","revision_realized","shadow_signals","entry_readiness",
            "confirmation_diagnostics")
 ROOT = ("version","last_tick","started","status","worker_role","worker_error",
-        "ledger_status","markets","runner_latency","strategy_revision")
+        "ledger_status","markets","feeds","storage","runner_latency","strategy_revision")
 RUNNER = ("version","attempts","full","partial","missed","uncertain","unobservable",
           "stable_compared","stable_matches","projected_compared","projected_matches",
           "projected_full","projected_partial","projected_missed","match_pct","coverage_pct")
