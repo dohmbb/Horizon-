@@ -1,0 +1,5 @@
+# Direct dependency constraints for the Railway migration.
+cryptography==50.0.0
+psycopg==3.2.10
+psycopg-binary==3.2.10
+websockets==16.0

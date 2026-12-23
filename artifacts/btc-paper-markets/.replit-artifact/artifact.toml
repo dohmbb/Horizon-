@@ -1,0 +1,24 @@
+kind = "web"
+previewPath = "/"
+title = "Horizon Luxury"
+description = "Nine independent BTC paper engines"
+version = "1.0.0"
+id = "artifacts/btc-paper-markets"
+router = "path"
+[[services]]
+name = "web"
+paths = ["/"]
+localPort = 22507
+[services.development]
+run = "bash -c 'cp horizon-one/horizon/luxury.html artifacts/btc-paper-markets/index.html && cp horizon-one/horizon/dashboard.html artifacts/btc-paper-markets/legacy.html && exec python3 -m http.server 22507 --bind 0.0.0.0 --directory artifacts/btc-paper-markets'"
+[services.production]
+build = ["bash", "-c", "mkdir -p artifacts/btc-paper-markets/dist/public && cp horizon-one/horizon/luxury.html artifacts/btc-paper-markets/dist/public/index.html && cp horizon-one/horizon/dashboard.html artifacts/btc-paper-markets/dist/public/legacy.html"]
+serve = "static"
+publicDir = "artifacts/btc-paper-markets/dist/public"
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+[services.env]
+PORT = "22507"
+BASE_PATH = "/"
+

@@ -1,0 +1,70 @@
+import copy,json,unittest
+from horizon import luxury as core,live_intents as live
+from horizon.feeds import Book,Contract
+
+def fixture(name,side):
+    if name=="Dislocation":start,end,minute,mid,prior=0,3600,15,.75,.80
+    elif name=="Echo Revised":start,end,minute,mid,prior=0,3600,40,.94,.90
+    elif name=="Ultra Opportunity":start,end,minute,mid,prior=0,900,5,.65,.65
+    elif name=="Consensus Ultra":start,end,minute,mid,prior=0,900,4,.84,.80
+    else:start,end,minute,mid,prior=2700,3600,9,.83,.79
+    c=Contract(name,start,end,100.,True)
+    if side=="DOWN":mid,prior=1-mid,1-prior
+    for i in range(2):
+        t=start+60*(minute+i);b=Book([(round(mid-.005,6),1000)],[(round(mid+.005,6),1000)],t,0,t)
+        f=dict(minute=minute+i,minute_event=t,prior_mid=prior,predictions={})
+        if name=="Ultra Opportunity":
+            f["ultra_opportunity"]=dict(event=t,fresh_venues=2,spot_venues=2,receipt_venues=0,
+                minute=minute+i,spot_z=1.5,caution=False,sides={side:dict(proxy_edge=.11,
+                proxy_probability=.92,ask=(b if side=="UP" else b.opposite()).asks[0][0],supplemental_hypothesis=True)})
+        yield [(c,b,f)],{c.slug:b},t
+
+class LiveParity(unittest.TestCase):
+    def test_all_seven_both_sides_shared_decisions(self):
+        for name in live.SELECTABLE:
+            for side in ("UP","DOWN"):
+                with self.subTest(model=name,side=side):
+                    paper=core.new_account();account=core.new_account()
+                    got=False
+                    for markets,books,now in fixture(name,side):
+                        orig=copy.deepcopy(account)
+                        proposal=live.plan(name,account,markets,books,now)
+                        self.assertEqual(account,orig)
+                        core._strategy_tick({"strategy_revision":core.REVISION,"engines":{name:paper}},markets,books,now,[])
+                        self.assertEqual(proposal.next_account,paper)
+                        if proposal.intent:
+                            i=proposal.intent;got=True;self.assertEqual(i.side,side)
+                            p=paper["positions"][0]
+                            self.assertEqual(i.qty,p["qty"]);self.assertAlmostEqual(i.modeled_gross+i.modeled_fee,p["cost"])
+                            self.assertEqual(i.yes_side,side=="UP")
+                            account=live.reconcile(proposal,qty=i.qty,gross=i.modeled_gross,fee=i.modeled_fee,books=books,now=now)
+                            # The only metadata difference for identical execution is its source label.
+                            account["positions"][0]["execution_model"]=p["execution_model"]
+                            self.assertAlmostEqual(account["cash"],paper["cash"])
+                            self.assertAlmostEqual(account["fees"],paper["fees"])
+                            self.assertAlmostEqual(account["equity"],paper["equity"])
+                        else:account=proposal.next_account
+                    self.assertTrue(got)
+    def test_partial_and_zero_fill_not_paper_position(self):
+        name="Consensus Scaled";v=core.new_account()
+        for markets,books,now in fixture(name,"UP"):
+            d=live.plan(name,v,markets,books,now)
+            if not d.intent:v=d.next_account
+        i=d.intent;qty=i.qty//2;gross=qty*.83;fee=.5
+        a=live.reconcile(d,qty=qty,gross=gross,fee=fee,books=books,now=now)
+        self.assertEqual(a["positions"][0]["qty"],qty);self.assertAlmostEqual(a["cash"],1000-gross-fee)
+        z=live.reconcile(d,qty=0,gross=0,fee=0,books=books,now=now)
+        self.assertFalse(z["positions"]);self.assertAlmostEqual(z["cash"],1000)
+        self.assertIn("confirmed no fill",z["reason"])
+        for args in ((None,0,0),(i.qty+1,1,0),(1,i.limit+.01,0)):
+            with self.assertRaises(ValueError):live.reconcile(d,qty=args[0],gross=args[1],fee=args[2],books=books,now=now)
+    def test_switch_keeps_old_holdings(self):
+        v=core.new_account();v["pending"]={"some":"unfilled signal"};v["positions"]=[{"id":"old"}]
+        state={"selected":"Consensus","accounts":{"Consensus":v},"unresolved_order":None}
+        result=live.switch_preference(state,"Consensus Scaled")
+        self.assertEqual(result["selected"],"Consensus Scaled")
+        self.assertEqual(result["accounts"]["Consensus"]["positions"],v["positions"])
+        self.assertIsNone(result["accounts"]["Consensus"]["pending"]);self.assertTrue(v["pending"])
+        with self.assertRaises(ValueError):live.switch_preference(dict(state,unresolved_order="unknown"),"Consensus Scaled")
+        with self.assertRaises(ValueError):live.switch_preference(state,"Echo Original")
+

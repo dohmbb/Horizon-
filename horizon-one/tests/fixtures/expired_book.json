@@ -1,0 +1,66 @@
+{
+  "marketData": {
+    "marketSlug": "cpc-btc-updown-1h-2026-12-19-0700z",
+    "bids": [],
+    "offers": [],
+    "state": "MARKET_STATE_EXPIRED",
+    "stats": {
+      "openPx": {
+        "value": "0.4600",
+        "currency": "USD"
+      },
+      "closePx": {
+        "value": "0.9900",
+        "currency": "USD"
+      },
+      "lowPx": {
+        "value": "0.3800",
+        "currency": "USD"
+      },
+      "highPx": {
+        "value": "0.9900",
+        "currency": "USD"
+      },
+      "lastTradePx": {
+        "value": "0.9900",
+        "currency": "USD"
+      },
+      "settlementPx": {
+        "value": "1.0000",
+        "currency": "USD"
+      },
+      "sharesTraded": "118999.9900",
+      "notionalTraded": {
+        "value": "92339.1805",
+        "currency": "USD"
+      },
+      "lastTradeQty": "0.8100",
+      "openInterest": "0.0000",
+      "openSetTime": "2026-12-19T07:00:01.196302011Z",
+      "closeSetTime": "2026-12-19T08:00:00.006636814Z",
+      "highSetTime": "2026-12-19T07:50:55.181536014Z",
+      "lowSetTime": "2026-12-19T07:00:58.658125640Z",
+      "lastTradeSetTime": "2026-12-19T07:59:56.782789599Z",
+      "settlementSetTime": "2026-12-19T08:00:21.828463943Z",
+      "openInterestSetTime": "2026-12-19T08:00:18.268376826Z",
+      "notionalSetTime": "2026-12-19T07:59:56.782789599Z",
+      "settlementPriceCalculationMethod": "SETTLEMENT_PRICE_CALCULATION_METHOD_EVENT_TIER_1",
+      "currentPx": {
+        "value": "0.9900",
+        "currency": "USD"
+      },
+      "lastPriceSample": {
+        "longPx": {
+          "value": "0.9900",
+          "currency": "USD"
+        },
+        "shortPx": {
+          "value": "0.01",
+          "currency": "USD"
+        },
+        "ts": "2026-12-19T08:00:21.828463943Z"
+      }
+    },
+    "transactTime": "2026-12-19T08:00:21.828463943Z"
+  }
+}
