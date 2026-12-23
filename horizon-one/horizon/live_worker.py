@@ -94,6 +94,7 @@ class Runner:
             try:self.transaction(lambda s,_:s.update(enabled=False,ready=False,reason="Worker stopped") if s["boot"]==self.boot else None)
             except Exception:pass
             self._drop_db()
+            if isinstance(self.venue,Venue):self.venue.close()
     def step(self,markets,books,_feed_time):
         if self.stop.is_set() or not self.leader():return
         def inspect(s,selected):
@@ -111,7 +112,9 @@ class Runner:
         if old is None:return
         if old["unresolved"]:
             self.recover(old["unresolved"],books);return
+        snapshot_started=time.perf_counter()
         cash,positions,orders=self.venue.snapshot()
+        snapshot_ms=round((time.perf_counter()-snapshot_started)*1000,2)
         now=self.clock()
         # Never replace the only first-minute quote with a later update while
         # venue balance and inventory checks are in flight.
@@ -131,6 +134,7 @@ class Runner:
             if s["boot"]!=self.boot or s["unresolved"]:return None
             s["heartbeat"]=self.clock()
             s["event_diagnostics"]=event_stats
+            s["timing"]={"account_snapshot_ms":snapshot_ms,"observation_age_ms":round(max(0,(self.clock()-_feed_time)*1000),2) if markets else None,"checked_at":self.clock()}
             if old["epoch"]!=s["epoch"] or _feed_time<s.get("event_floor",0):
                 s["reason"]="Live control changed; awaiting new observation";return None
             if s["enabled"]:
@@ -166,7 +170,9 @@ class Runner:
             if not a.get("live_initialized"):
                 a.update(cash=cash,peak=cash,live_initialized=True)
             a["cash"]=cash
+            plan_started=time.perf_counter()
             d=plan(selected,a,markets,books,self.clock())
+            s["timing"]["model_ms"]=round((time.perf_counter()-plan_started)*1000,2)
             if d.intent is None:
                 s["accounts"][selected]=d.next_account;s["reason"]=d.next_account["reason"];return None
             i=d.intent
@@ -201,6 +207,7 @@ class Runner:
                 if not isinstance(oid,str) or not oid:raise ValueError("Missing order ID")
                 s["unresolved"]["venue_id"]=oid
                 s["unresolved"]["latency_ms"]=max(0,1000*(self.clock()-start))
+                s.setdefault("timing",{})["submit_ack_ms"]=s["unresolved"]["latency_ms"]
                 s["reason"]="Venue acknowledged IOC; checking executions"
                 return True
             except Exception:
@@ -228,7 +235,7 @@ class Runner:
                 if p["id"]==i.order_id:
                     p.update(venue_order_id=oid,actual_order_latency_ms=u.get("latency_ms"))
             s["accounts"][i.strategy]=a
-            s["last_order"]={"venue_order_id":oid,"strategy":i.strategy,"market_slug":i.market_slug,"actual":result,"latency_ms":u.get("latency_ms"),"at":self.clock()}
+            s["last_order"]={"decision_key":i.decision_key,"venue_order_id":oid,"strategy":i.strategy,"market_slug":i.market_slug,"actual":result,"latency_ms":u.get("latency_ms"),"at":self.clock()}
             s["unresolved"]=None;s["reason"]=("Venue confirmed no fill" if result["qty"]==0 else "Venue confirmed partial fill" if result["qty"]<i.qty else "Venue confirmed full fill")
             if a.get("reconciliation_required"):s.update(enabled=False,ready=False)
         self.transaction(finish)

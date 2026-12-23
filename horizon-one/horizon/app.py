@@ -287,7 +287,8 @@ def serve(path,port,postgres_url=None):
                               "fresh":age is not None and -2<=age<=8 and m.get("start",0)<=now<m.get("end",0)}
                 fresh=0<=now-heartbeat<=12 and all(m["fresh"] for m in feeds.values())
                 streaming=fresh and all(m["source"]=="stream" for m in feeds.values())
-                health={"status":"ok" if streaming else "degraded","worker_role":state.get("worker_role"),"heartbeat_age":now-heartbeat,
+                from .luxury_quote_policy import theta_at
+                health={"fee_policy":{"theta":theta_at(now),"rebates":False,"future_regime_assumption":.117,"effective_at":1798779600,"future_rate_verified":False},"status":"ok" if streaming else "degraded","worker_role":state.get("worker_role"),"heartbeat_age":now-heartbeat,
                         "markets":feeds,"errors":state.get("feeds",{}),"storage":state.get("storage",{}),"runner_latency":state.get("runner_latency",{})}
                 data=json.dumps(health,allow_nan=False,separators=(",",":")).encode()
                 self.send_response(200 if streaming else 503);self.send_header("Content-Type","application/json");self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data);return

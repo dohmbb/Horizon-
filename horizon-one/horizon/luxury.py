@@ -926,8 +926,7 @@ def run(store):
                     f=features.observe(c,b,src,now)
                     if f:
                         markets.append((c,b,f))
-                        observations.append((c.slug,b.exchange_ts,dict(contract=asdict(c),features=f,book=asdict(b),
-                            spot_books={k:asdict(v) for k,v in src.items() if k!="Polymarket US"})))
+                        observations.append((c,b,f,src))
                         s["markets"][str(h)]=dict(**asdict(c),mid=b.mid,spot=f["spot"],source=b.source,event=b.exchange_ts,spread=f["spread"])
                     elif features.rows.get(c.slug):
                         # Current second market is valid for graph comparison, but
@@ -971,7 +970,13 @@ def run(store):
                 decision=prior_decision!=luxury_retention.decision_signature(s)
                 trade=prior_trade!=luxury_retention.trade_signature(s) or bool(closed)
                 risk=prior_risk!=luxury_retention.decision_signature(s,True)
-                observations=luxury_retention.retain(observations,decision,trade)
+                # Avoid building/deep-copying full historical payloads on discarded
+                # observations; decision inputs above are untouched.
+                observations=luxury_retention.retain([
+                    (c.slug,b.exchange_ts,dict(contract=asdict(c),features=f,book=asdict(b),
+                       **({"spot_books":{k:asdict(v) for k,v in src.items() if k!="Polymarket US"}} if decision or trade else {})))
+                    for c,b,f,src in observations if decision or trade or f.get("minute_event")==b.exchange_ts
+                ],decision,trade)
                 if not observations and not closed and not decision and not risk and now-last_saved<1:
                     wake.wait(1.);continue
                 store.save(s,observations,closed)

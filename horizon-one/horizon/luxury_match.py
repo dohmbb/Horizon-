@@ -4,6 +4,7 @@ Each accepted paper order is mirrored as a fixed-size limit IOC *intent*. We
 compare displayed L2 depth at decision and at the first later observed event.
 Neither is an exchange fill or a measured order transport latency.
 """
+import hashlib,json
 from .model import sweep_details
 from . import luxury_latency
 from .luxury_quote_policy import theta_at
@@ -11,6 +12,12 @@ from .luxury_quote_policy import theta_at
 VERSION = "dry-ioc-observation-v1"
 MAX_RECENT = 100
 MAX_WAIT = 30
+
+def decision_key(strategy,slug,side,action,event):
+    """Same event/strategy key in paper and live, not a claim of equal fills."""
+    if event is None:return None
+    payload=json.dumps([strategy,slug,side,action,float(event)],separators=(",",":"))
+    return hashlib.sha256(payload.encode()).hexdigest()[:24]
 
 def state(v):
     return v.setdefault("execution_match", dict(version=VERSION, attempts=0,
@@ -62,7 +69,7 @@ def observe(s,prior,books,now,new_closed,calibration=None,history=None):
             limit=leg["limit"] if leg else p.get("execution_limit")
             if limit is not None:
                 record(m,p,"BUY",p["qty"],p["cost"]-p["fee"],p["fee"],
-                       limit,books,now,calibration=calibration)
+                       limit,books,now,calibration=calibration,strategy=name)
         for key,t in new_closed:
             if not key.startswith(("Echo:" if name=="Echo Original" else name+":")):continue
             if t.get("reason")!="Executable sale > hold EV":continue
@@ -74,17 +81,17 @@ def observe(s,prior,books,now,new_closed,calibration=None,history=None):
             _,_,_,legs_sell=sweep_details(sb.bids,t["qty"],theta_at(now))
             if legs_sell:
                 record(m,t,"SELL",t["qty"],t["payout"]+t["exit_fee"],t["exit_fee"],
-                       legs_sell[-1]["price"],books,now,calibration=calibration)
+                       legs_sell[-1]["price"],books,now,calibration=calibration,strategy=name)
         m["match_pct"]=100*m["matches"]/m["compared"] if m["compared"] else None
 
-def record(m,p,action,qty,gross,fee,limit,books,now,calibration=None):
+def record(m,p,action,qty,gross,fee,limit,books,now,calibration=None,strategy=None):
     slug=p["contract"]["slug"];b=books.get(slug)
     if not b or b.exchange_ts is None or not b.fresh(now):return
     paper=dict(qty=qty,gross=gross,fee=fee,price=gross/qty)
     same=result(b,p["side"],action,qty,limit,now)
     row=dict(id=f'{action}:{p["id"]}:{now}',slug=slug,end=p["contract"]["end"],
         side=p["side"],action=action,qty=qty,limit=limit,time_in_force="IOC",
-        at=now,event=b.exchange_ts,source=b.source,
+        at=now,event=b.exchange_ts,source=b.source,decision_key=decision_key(strategy,slug,p["side"],action,b.exchange_ts) if strategy else None,
         feed_age_ms=round((now-b.received)*1000,1),
         exchange_event_age_ms=round((now-b.exchange_ts)*1000,1),
         paper=paper,same_book=same,same_match=agrees(paper,same),

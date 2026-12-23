@@ -8,6 +8,7 @@ can be reconciled into a real ledger. No references to the paper ledger.
 import copy,math
 from dataclasses import dataclass
 from . import luxury as core
+from .luxury_match import decision_key
 
 SELECTABLE=("Dislocation","Echo Revised","Consensus","Consensus Scaled","Consensus Medium","Consensus Ultra","Ultra Opportunity")
 @dataclass(frozen=True)
@@ -24,6 +25,7 @@ class Intent:
     modeled_gross:float
     modeled_fee:float
     model_position:dict
+    decision_key:str|None=None
     @property
     def yes_side(self):return (self.side=="UP")==self.long_up
 
@@ -55,7 +57,8 @@ def plan(strategy,account,markets,books,now):
         if len(legs)!=1:raise ValueError("Missing immutable signal limit")
         limit=legs[0]["limit"]
     intent=Intent(strategy,core.REVISION,p["id"],c["slug"],p["side"],c["long_up"],p["qty"],
-                  limit,now,p["cost"]-p["fee"],p["fee"],copy.deepcopy(p))
+                  limit,now,p["cost"]-p["fee"],p["fee"],copy.deepcopy(p),
+                  decision_key(strategy,c["slug"],p["side"],"BUY",books[c["slug"]].exchange_ts) if c["slug"] in books else None)
     return Decision(strategy,v,intent,pre["peak"])
 
 def reconcile(decision,*,qty,gross,fee,books,now):

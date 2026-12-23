@@ -47,3 +47,23 @@ class CredentialCompatibilityTests(unittest.TestCase):
             with self.assertRaises(CredentialFormatError) as e:v.request("GET",BALANCES)
             self.assertIn("secret key",safe_failure(e.exception))
 
+
+class SnapshotPoolTest(unittest.TestCase):
+    def test_fresh_parallel_reads_reuse_threads_not_balances(self):
+        from horizon.live_execution import Venue
+        from horizon.live_account import BALANCES
+        v=Venue({})
+        counts={}
+        def request(method,path):
+            counts[path]=counts.get(path,0)+1
+            if path==BALANCES:return {'balances':[{'currency':'USD','buyingPower':counts[path]}]}
+            if path.endswith('positions'):return {'eof':True,'positions':{}}
+            return {'orders':[]}
+        v.request=request
+        try:
+            self.assertEqual(v.snapshot()[0],1)
+            pool=v._pool
+            self.assertEqual(v.snapshot()[0],2)
+            self.assertIs(v._pool,pool)
+            self.assertEqual(list(counts.values()),[2,2,2])
+        finally:v.close()

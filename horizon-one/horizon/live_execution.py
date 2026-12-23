@@ -30,6 +30,7 @@ class Venue:
     def __init__(self,env=None,transport=None):
         self.env=os.environ if env is None else env
         self.transport=transport or build_opener(NoRedirect()).open
+        self._pool=None
     def request(self,method,path,body=None):
         if method=="POST" and (path!="/v1/orders" or self.env.get("POLYMARKET_LIVE_TRADING")!="1"):
             raise ValueError("Live execution interlock disabled")
@@ -39,16 +40,24 @@ class Venue:
         req=Request(HOST+path,data=json.dumps(body).encode() if body is not None else None,headers=headers,method=method)
         with self.transport(req,timeout=5) as response:return json.loads(response.read(2_000_001))
     def snapshot(self):
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            balance=pool.submit(self.request,"GET",BALANCES)
-            position=pool.submit(self.request,"GET","/v1/portfolio/positions")
-            opened=pool.submit(self.request,"GET","/v1/orders/open")
-            balances=balance.result()["balances"];p=position.result();orders=opened.result()["orders"]
+        # Reuse workers, not account data. All three authenticated GETs remain
+        # fresh on every evaluation; results must all complete before proceeding.
+        if self._pool is None:self._pool=ThreadPoolExecutor(max_workers=3,thread_name_prefix="venue-read")
+        balance=self._pool.submit(self.request,"GET",BALANCES)
+        position=self._pool.submit(self.request,"GET","/v1/portfolio/positions")
+        opened=self._pool.submit(self.request,"GET","/v1/orders/open")
+        try:balances=balance.result()["balances"];p=position.result();orders=opened.result()["orders"]
+        finally:
+            # No overlap with an abandoned snapshot on error.
+            from concurrent.futures import wait
+            wait((balance,position,opened))
         cash=number(next(row["buyingPower"] for row in balances if row["currency"]=="USD"))
         if p.get("eof") is not True:raise InventoryError("Account inventory response incomplete; cannot verify positions")
         positions={slug:number(row["netPosition"]) for slug,row in p["positions"].items() if not row.get("expired",False) and number(row["netPosition"])!=0}
         if not isinstance(orders,list) or cash<0:raise InventoryError("Account balance or open-order response invalid")
         return cash,positions,orders
+    def close(self):
+        if self._pool is not None:self._pool.shutdown(wait=False,cancel_futures=True);self._pool=None
     def submit(self,intent):
         # Floor to a venue tick in side-price terms, never worse than the intended limit.
         limit=Decimal(str(intent.limit)).quantize(Decimal(".01"),rounding=ROUND_FLOOR)

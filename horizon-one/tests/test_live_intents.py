@@ -37,6 +37,10 @@ class LiveParity(unittest.TestCase):
                             p=paper["positions"][0]
                             self.assertEqual(i.qty,p["qty"]);self.assertAlmostEqual(i.modeled_gross+i.modeled_fee,p["cost"])
                             self.assertEqual(i.yes_side,side=="UP")
+                            from horizon import luxury_match
+                            audit=luxury_match.state({})
+                            luxury_match.record(audit,p,"BUY",i.qty,i.modeled_gross,i.modeled_fee,i.limit,books,now,strategy=name)
+                            self.assertEqual(i.decision_key,audit["pending"][0]["decision_key"])
                             account=live.reconcile(proposal,qty=i.qty,gross=i.modeled_gross,fee=i.modeled_fee,books=books,now=now)
                             # The only metadata difference for identical execution is its source label.
                             account["positions"][0]["execution_model"]=p["execution_model"]
