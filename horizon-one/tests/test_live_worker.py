@@ -195,3 +195,43 @@ class EarlyExitCopyTests(unittest.TestCase):
             self.assertEqual(float(result["price"]["value"]),.61 if yes else .39)
             r={"id":"x","marketSlug":"fake","state":"ORDER_STATE_FILLED","cumQuantity":5,"avgPx":{"value":.62 if yes else .38},"commissionNotionalTotalCollected":{"value":.01}}
             self.assertAlmostEqual(terminal(r,i,"x")["gross"],3.1)
+
+class AccountOutageTests(unittest.TestCase):
+    def test_transient_account_failure_pauses_without_disarming_and_never_replays(self):
+        from urllib.error import HTTPError
+        name="Ultra Balanced"
+        with tempfile.TemporaryDirectory() as d:
+            clock=[100.]
+            ctrl=Control(d+"/db",env={"LIVE_RUNNER_PASSCODE":SECRET,"POLYMARKET_LIVE_TRADING":"1"},clock=lambda:clock[0])
+            class VenueWithOutage(FakeVenue):
+                code=None
+                def snapshot(self):
+                    if self.code:raise HTTPError("https://example.invalid",self.code,"test",{},None)
+                    return super().snapshot()
+            venue=VenueWithOutage();r=Runner(ctrl,venue,clock=lambda:clock[0]);r.initialize()
+            r.step([],{},clock[0]);self.assertTrue(ctrl.select(name,SECRET,True)["enabled"])
+            for code in (429,503):
+                clock[0]+=1.;venue.code=code;r.step([],{},clock[0])
+                status=ctrl.read()
+                self.assertTrue(status["enabled"]);self.assertFalse(status["execution_available"]);self.assertIn(str(code),status["reason"])
+                self.assertFalse(venue.orders)
+                clock[0]+=2.;venue.code=None;r.step([],{},clock[0])
+                self.assertTrue(ctrl.read()["enabled"]);self.assertTrue(ctrl.read()["execution_available"])
+                self.assertFalse(venue.orders)
+            clock[0]+=1;venue.code=401;r.step([],{},clock[0])
+            status=ctrl.read();self.assertFalse(status["enabled"]);self.assertIn("401",status["last_disarm"]["reason"])
+            clock[0]+=2;venue.code=None;r.step([],{},clock[0])
+            self.assertFalse(ctrl.read()["enabled"]);self.assertTrue(ctrl.read()["execution_available"])
+            self.assertFalse(venue.orders)
+    def test_owner_can_turn_off_during_outage(self):
+        from urllib.error import HTTPError
+        with tempfile.TemporaryDirectory() as d:
+            clock=[100.]
+            ctrl=Control(d+"/db",env={"LIVE_RUNNER_PASSCODE":SECRET,"POLYMARKET_LIVE_TRADING":"1"},clock=lambda:clock[0])
+            venue=FakeVenue();r=Runner(ctrl,venue,clock=lambda:clock[0]);r.initialize()
+            r.step([],{},clock[0]);ctrl.select("Ultra Balanced",SECRET,True)
+            def fail():raise HTTPError("https://example.invalid",429,"test",{},None)
+            venue.snapshot=fail;clock[0]+=1;r.step([],{},clock[0]);self.assertTrue(ctrl.read()["enabled"])
+            ctrl.select("Ultra Balanced",SECRET,False)
+            venue.snapshot=lambda:(1000.,{},[]);clock[0]+=2;r.step([],{},clock[0])
+            self.assertFalse(ctrl.read()["enabled"]);self.assertFalse(venue.orders)

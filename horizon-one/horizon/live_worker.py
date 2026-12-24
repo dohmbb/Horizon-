@@ -2,6 +2,7 @@
 An immutable outbox is committed before a POST. An uncertain POST is never retried.
 """
 import copy,threading,time,uuid
+from urllib.error import HTTPError,URLError
 from dataclasses import asdict
 from . import luxury as core
 from .live_control import Control,TABLE,runtime,save_runtime
@@ -14,6 +15,7 @@ class Runner:
         self.control=control;self.venue=venue or Venue(control.env);self.clock=clock;self.leader=leader
         self.boot=uuid.uuid4().hex;self.stop=threading.Event();self.wake=threading.Event()
         self.inbox=DecisionInbox();self.mail=None;self.thread=None;self.last_poll=0;self._db=None
+        self.snapshot_retry_at=0.;self.snapshot_failures=0
     def _worker_db(self):
         # Only the background worker owns/reuses this connection; direct test
         # calls and external control requests use their own separate sessions.
@@ -30,8 +32,10 @@ class Runner:
         try:
             self.control.lock(db)
             s=runtime(db);selected=db.execute(f"SELECT selected FROM {TABLE} WHERE id=1").fetchone()[0]
-            prior=s.get("reason");prior_event=s.get("decision_event")
+            prior=s.get("reason");prior_event=s.get("decision_event");was_enabled=s.get("enabled")
             result=fn(s,selected)
+            if was_enabled and not s.get("enabled"):
+                s["last_disarm"]={"at":self.clock(),"reason":s.get("reason")}
             if s.get("reason")!=prior or s.get("decision_event")!=prior_event:
                 history=s.setdefault("decision_audit",[])
                 history.append({"at":self.clock(),"strategy":selected,"reason":s.get("reason"),"enabled":bool(s.get("enabled")),"event":s.get("decision_event")})
@@ -54,7 +58,7 @@ class Runner:
         if self.thread:self.thread.join(1)
     def initialize(self):
         def init(s,selected):
-            s.update(boot=self.boot,enabled=False,ready=False,heartbeat=self.clock(),epoch=s["epoch"]+1,reason="Live runner OFF after startup",event_floor=self.clock())
+            s.update(boot=self.boot,enabled=False,ready=False,heartbeat=self.clock(),epoch=s["epoch"]+1,reason="Live runner OFF after startup",event_floor=self.clock(),snapshot_paused=False)
             for a in s["accounts"].values():a["pending"]=None
         self.transaction(init)
     def run(self):
@@ -81,11 +85,13 @@ class Runner:
                     if tick-last_check>=0.5:
                         control=self.control.read(db=self._worker_db())
                         enabled=control["enabled"];last_check=tick
-                    if not enabled and self.clock()-self.last_poll<3:continue
+                    # A spot tick is not an account poll. Three fresh authenticated GETs
+                    # per snapshot need a bounded cadence when armed.
+                    if self.clock()-self.last_poll<(1.0 if enabled else 3.0):continue
                     self.last_poll=self.clock()
                     self.step(*(self.mail or ([],{},self.clock())))
                 except Exception as ex:
-                    print("Live worker check failed:",type(ex).__name__,getattr(ex,"sqlstate",None),flush=True)
+                    print("Live worker check failed:",safe_failure(ex),type(ex).__name__,getattr(ex,"sqlstate",None),flush=True)
                     reason=safe_failure(ex);self._drop_db();enabled=False
                     try:self.transaction(lambda s,_:s.update(enabled=False,ready=False,reason=reason,heartbeat=self.clock()) if s["boot"]==self.boot else None)
                     except Exception:self._drop_db()
@@ -101,7 +107,7 @@ class Runner:
             if s["boot"]!=self.boot:return None
             now=self.clock()
             if s["enabled"] and not 0<=now-s["heartbeat"]<=15:
-                s.update(enabled=False,ready=False)
+                s.update(enabled=False,ready=False,reason="Live worker heartbeat expired; re-enable required")
                 for a in s["accounts"].values():a["pending"]=None
             s["heartbeat"]=now
             if not self.control.configured():
@@ -112,8 +118,27 @@ class Runner:
         if old is None:return
         if old["unresolved"]:
             self.recover(old["unresolved"],books);return
+        if self.clock()<self.snapshot_retry_at:return
         snapshot_started=time.perf_counter()
-        cash,positions,orders=self.venue.snapshot()
+        try:cash,positions,orders=self.venue.snapshot()
+        except (HTTPError,URLError,TimeoutError) as ex:
+            # No POST has been attempted. Recheck transient GET failures without
+            # discarding the owner's authorization; never transact while paused.
+            transient=(ex.code in (408,429) or 500<=ex.code<600) if isinstance(ex,HTTPError) else True
+            reason=safe_failure(ex)
+            print("Live account snapshot failed:",reason,flush=True)
+            self.snapshot_failures+=1
+            self.snapshot_retry_at=self.clock()+min(8,2**min(self.snapshot_failures-1,3))
+            def failure(s,_):
+                if s["boot"]!=self.boot:return
+                s.update(ready=False,heartbeat=self.clock(),reason=reason, last_account_fault={"at":self.clock(),"reason":reason})
+                if not transient or s["unresolved"]:
+                    s.update(enabled=False,snapshot_paused=False)
+                else:
+                    s["snapshot_paused"]=True
+                    s["reason"]=reason+" · orders paused; retrying account"
+            self.transaction(failure);return
+        self.snapshot_failures=0;self.snapshot_retry_at=0.
         snapshot_ms=round((time.perf_counter()-snapshot_started)*1000,2)
         now=self.clock()
         # Never replace the only first-minute quote with a later update while
@@ -139,7 +164,7 @@ class Runner:
             s["heartbeat"]=self.clock()
             s["event_diagnostics"]=event_stats
             s["timing"]={"account_snapshot_ms":snapshot_ms,"observation_age_ms":round(max(0,(self.clock()-_feed_time)*1000),2) if markets else None,"checked_at":self.clock()}
-            if old["epoch"]!=s["epoch"] or _feed_time<s.get("event_floor",0):
+            if old["epoch"]!=s["epoch"] or (_feed_time<s.get("event_floor",0) and not s.get("snapshot_paused")):
                 s["reason"]="Live control changed; awaiting new observation";return None
             if s["enabled"]:
                 ev=[]
@@ -163,6 +188,10 @@ class Runner:
                 s.update(enabled=False,ready=False,reason="Untracked or unreconciled venue inventory; no live orders")
                 return None
             s["ready"]=True
+            if s.pop("snapshot_paused",False):
+                s["event_floor"]=self.clock()
+                s["reason"]="Account verified again · waiting for fresh paper decision" if s["enabled"] else "Ready · live orders OFF"
+                return None
             if s["selected"]!=selected:
                 for a in s["accounts"].values():a["pending"]=None
                 s["selected"]=selected
@@ -196,7 +225,7 @@ class Runner:
         def submit(s,selected):
             if s["boot"]!=self.boot or not s["unresolved"] or s["unresolved"]["token"]!=u["token"]:return False
             b=books.get(i.market_slug);now=self.clock()
-            if (self.stop.is_set() or not self.leader() or not s["enabled"] or s["epoch"]!=u["epoch"] or selected!=i.strategy or not self.control.configured() or not b or not b.fresh(now) or now>=i.model_position["contract"]["end"]):
+            if (self.stop.is_set() or not self.leader() or not s["enabled"] or not s["ready"] or s["epoch"]!=u["epoch"] or selected!=i.strategy or not self.control.configured() or not b or not b.fresh(now) or now>=i.model_position["contract"]["end"]):
                 s["unresolved"]=None;s["reason"]="Order canceled before submission";return False
             # The reservation already committed. A lost response must leave it
             # unresolved across all replicas/restarts, never trigger another POST.

@@ -22,7 +22,7 @@ def save_runtime(db,s):
 
 def public(s,now,configured):
     healthy=0<=now-s["heartbeat"]<=15
-    return dict(selectable_models=list(SELECTABLE),sizing_policy="paper-absolute",enabled=bool(s["enabled"] and healthy),execution_available=bool(configured and healthy and s["ready"] and not s["unresolved"]),reason=s["reason"] if healthy else "Waiting for live worker",unresolved=bool(s["unresolved"]),event_diagnostics=s.get("event_diagnostics",{}),timing=s.get("timing",{}) if healthy and configured else {})
+    return dict(selectable_models=list(SELECTABLE),sizing_policy="paper-absolute",enabled=bool(s["enabled"] and healthy),execution_available=bool(configured and healthy and s["ready"] and not s["unresolved"]),reason=s["reason"] if healthy else "Waiting for live worker",last_disarm=s.get("last_disarm"),last_account_fault=s.get("last_account_fault"),unresolved=bool(s["unresolved"]),event_diagnostics=s.get("event_diagnostics",{}),timing=s.get("timing",{}) if healthy and configured else {})
 
 
 class ControlError(Exception):
@@ -113,6 +113,8 @@ class Control:
                 s["epoch"]+=1;s["event_floor"]=now
             if enabled is not None:
                 s["enabled"]=enabled
+                s["reason"]="Armed · waiting for fresh paper decision" if enabled else "Live orders OFF by owner"
+                if enabled:s.pop("last_disarm",None)
             if not s["enabled"]:
                 for account in s["accounts"].values():account["pending"]=None
             save_runtime(db,s)

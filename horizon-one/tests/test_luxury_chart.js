@@ -102,3 +102,8 @@ console.log('Astral Edition layout, curve, ticket tone, countdown and live event
 vm.runInContext(`for(let n of ['Dislocation','Echo Revised','Consensus Scaled','Consensus Ultra','Ultra Opportunity','Dip Buyer Plus','Ultra Balanced','Reversal','Adaptive','Ultra Spot Risk'])data.engines[n].mode='active paper';render();`,ctx);
 assert.deepEqual(new Set(elements.liveStrategy.children.map(o=>o.value)),new Set(['Dislocation','Echo Revised','Consensus Scaled','Consensus Ultra','Ultra Opportunity','Dip Buyer Plus','Ultra Balanced','Reversal','Adaptive','Ultra Spot Risk']));
 console.log('All 10 active model options passed');
+vm.runInContext(`applyLiveControl({selected:'Ultra Balanced',enabled:true,execution_available:false,reason:'Account API request failed (HTTP 429) · orders paused; retrying account'});`,ctx);
+assert.equal(elements.liveState.textContent,'ON · PAUSED (no orders)');
+assert.equal(elements.liveToggle.disabled,false);
+vm.runInContext(`applyLiveControl({selected:'Ultra Balanced',enabled:false,execution_available:true,reason:'Ready · live orders OFF',last_disarm:{reason:'Account API authentication or permission denied (HTTP 401)'}});`,ctx);
+assert.match(elements.liveRunnerNote.textContent,/Last automatic shutdown:.*401/);
