@@ -9,10 +9,10 @@ from .model import sweep_details
 from .luxury_quote_policy import RULES,active_rule,allowed_contract,qualifies,confirmation,theta_at,CONSENSUS_LANES
 from .storage import Postgres
 from . import luxury_echo_original as original
-from . import luxury_match,luxury_latency,luxury_readiness,luxury_retention
+from . import luxury_match,luxury_latency,luxury_readiness,luxury_retention,luxury_experiments
 
 VERSION="luxury-1.0-paper"
-NAMES=("Dislocation","Echo Original","Echo Revised","Exhaustion","Curvature","Spread","Paradox","Clock","Consensus","Consensus Scaled","Consensus Medium","Consensus High","Consensus Ultra","Ultra Opportunity","Path")
+NAMES=("Dislocation","Echo Original","Echo Revised","Exhaustion","Curvature","Spread","Paradox","Clock","Consensus","Consensus Scaled","Consensus Medium","Consensus High","Consensus Ultra","Ultra Opportunity","Path")+luxury_experiments.NAMES
 RETIRED_MODELS=frozenset(("Echo Original","Consensus High"))
 SCALED_NAME="Consensus Scaled"
 SCALED_POLICY="consensus-scaled-3-5-7-v1"
@@ -38,7 +38,7 @@ def migrate_echo(s):
     if set(engines)==set(NAMES):
         for name in RETIRED_MODELS:engines[name]["mode"]="retired"
         return s
-    added={"Consensus Medium","Consensus High","Consensus Ultra","Ultra Opportunity",SCALED_NAME}
+    added={"Consensus Medium","Consensus High","Consensus Ultra","Ultra Opportunity",SCALED_NAME}|set(luxury_experiments.NAMES)
     base=set(NAMES)-added
     if base<=set(engines)<=set(NAMES):
         for name in added:engines.setdefault(name,new_account())
@@ -465,6 +465,7 @@ def close(v,p,qty,payout,fee,now,why,events,name):
 def resolve(s,c,outcome,now,events):
     if outcome not in (0,1) or now<c.end:raise ValueError("Invalid resolution")
     for name,v in s["engines"].items():
+        luxury_experiments.resolve_missed(v,c,outcome)
         for p in list(v["positions"]):
             if p["contract"]["slug"]==c.slug:
                 close(v,p,p["qty"],p["qty"]*int((p["side"]=="UP")==bool(outcome)),0,now,"Official settlement",events,name)
@@ -727,6 +728,8 @@ def _strategy_tick(s,markets,books,now,events,ultra_budget=None,ultra_execution=
             peak=v["peak"];mark(v,books,now);v["peak"]=peak
             continue
         mark(v,books,now)
+        if name in luxury_experiments.NAMES:
+            luxury_experiments.tick(name,v,markets,books,now,events);continue
         if name=="Ultra Opportunity":
             ultra_opportunity_tick(v,markets,now);continue
         if name=="Paradox":
@@ -788,6 +791,8 @@ def _strategy_tick(s,markets,books,now,events,ultra_budget=None,ultra_execution=
                         failure=("risk_or_budget" if budget<MIN_COST else "limit_price" if sb.asks[0][0]>l["limit"] else "depth_or_fee")
                         depth_fraction=ULTRA_DEPTH_PARTICIPATION if name=="Consensus Ultra" and intent.get("execution_policy")==ULTRA_EXECUTION_POLICY else .25
                         n,g,fee=quote_buy(sb,budget,l["limit"],now,quantity_cap=None if name=="Consensus Ultra" else 500,participation=depth_fraction)
+                        if not n and failure=="limit_price" and name in ("Consensus","Consensus Medium",SCALED_NAME):
+                            luxury_experiments.record_missed_limit(v,c,l["side"],sb,budget,now)
                         if n:
                             fills=[position(c,l["side"],n,g,fee,now,None,REVISION)]
                             fills[0].update(signal_at=intent["at"],order_ready_at=now,paper_fill_at=now,
@@ -856,6 +861,8 @@ def tick(s,markets,books,now,events,ultra_budget=None,ultra_execution=ULTRA_EXEC
     # as a gate. An observation error cannot interrupt the trading loop.
     for name,v in s["engines"].items():
         try:
+            if name in luxury_experiments.NAMES:
+                v["entry_readiness"]=luxury_readiness.result(now,100 if v["positions"] else 96 if v["pending"] else 0,"holding" if v["positions"] else "pending" if v["pending"] else "waiting",v["reason"]);continue
             v["entry_readiness"]=luxury_readiness.readiness(name,v,markets,now,
                 risk_allowed=risk_allowed,entry_budget=entry_budget,
                 ultra_budget=lambda account,limit,t:ultra_execution_budget(account,limit,t,ultra_execution))
@@ -879,7 +886,7 @@ def run(store):
     wake=threading.Event();spots=SpotStreams(wake);latency_calibration=luxury_latency.Calibration()
     streams={h:MarketStream(wake) for h in (900,3600)}
     recovery={h:FeedRecovery(streams[h],spots,wake,market_only=(h==900)) for h in streams}
-    contracts={h:None for h in streams};due={h:0 for h in streams};missing_since={h:None for h in streams};lookups={};resolutions={};retry={};last_saved=0.
+    contracts={h:None for h in streams};due={h:0 for h in streams};missing_since={h:None for h in streams};lookups={};resolutions={};retry={};last_saved=0.;discovery_errors={}
     runner.start()
     maintenance=luxury_retention.Maintenance(store.pg,snapshot) if store.pg else None
     try:
@@ -893,12 +900,13 @@ def run(store):
                     if h in lookups and lookups[h].done():
                         try:
                             found=lookups[h].result()
+                            if found.start<=now<found.end:discovery_errors.pop(h,None)
                             if found.start<=now<found.end and found!=contracts[h]:
-                                contracts[h]=found;missing_since[h]=None
+                                contracts[h]=found;missing_since[h]=None;discovery_errors.pop(h,None)
                                 try:features.minutes[found.slug]=store.recent_minutes(found,now)
                                 except Exception as ex:
                                     errors["history "+str(h)]=type(ex).__name__
-                        except Exception as ex:errors[str(h)]=type(ex).__name__
+                        except Exception as ex:discovery_errors[h]="Contract discovery failed ("+type(ex).__name__+")"
                         del lookups[h]
                     # If the exchange closes/replaces a discovered contract or
                     # both transports stay empty, independently rediscover it.
@@ -919,6 +927,7 @@ def run(store):
                     now=time.time()
                     if not c or not b or b.exchange_ts is None or not b.fresh(now) or not c.start<=now<c.end:
                         if missing_since[h] is None:missing_since[h]=now
+                        if not c:errors["BTC "+str(h//60)+"m"]=discovery_errors.get(h,"Awaiting verified contract discovery")
                         continue
                     missing_since[h]=None
                     books[c.slug]=b
@@ -936,6 +945,11 @@ def run(store):
                 for h in list(s["markets"]):
                     if s["markets"][h]["slug"] not in books:s["markets"].pop(h)
                 held={p["contract"]["slug"]:Contract(**p["contract"]) for v in list(s["engines"].values())+luxury_forward.accounts(s) for p in v["positions"]}
+                # Bounded shadow outcomes never affect account cash or actual order decisions.
+                for v in s["engines"].values():
+                    for item in v.get("missed_limit_shadow",{}).values():
+                        c=Contract(**item["contract"])
+                        held.setdefault(c.slug,c)
                 for slug,future in list(resolutions.items()):
                     if future.done():
                         del resolutions[slug]
@@ -1061,4 +1075,5 @@ def worker(path,pg,sleep=time.sleep):
                     return
     finally:
         store.close()
+
 

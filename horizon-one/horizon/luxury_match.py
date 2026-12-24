@@ -72,7 +72,7 @@ def observe(s,prior,books,now,new_closed,calibration=None,history=None):
                        limit,books,now,calibration=calibration,strategy=name)
         for key,t in new_closed:
             if not key.startswith(("Echo:" if name=="Echo Original" else name+":")):continue
-            if t.get("reason")!="Executable sale > hold EV":continue
+            if t.get("reason") not in ("Executable sale > hold EV","Executable sale > proxy hold value","Executable profit protection"):continue
             b=books.get(t["contract"]["slug"])
             if not b or not b.fresh(now):continue
             sb=b if t["side"]=="UP" else b.opposite()
@@ -102,4 +102,5 @@ def record(m,p,action,qty,gross,fee,limit,books,now,calibration=None,strategy=No
     if calibration is not None:
         try:luxury_latency.record(m,row,b,calibration)
         except Exception as ex:m["runner_audit_error"]=type(ex).__name__
+
 

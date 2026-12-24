@@ -1,4 +1,6 @@
 """Compact read-only dashboard transport; the full audit API remains intact."""
+from .luxury_experiments import health
+
 ACCOUNT = ("cash","realized","fees","positions","pending","history","signals",
            "misses","samples","reason","wins","losses","equity","equity_verified",
            "mode","revision_realized","shadow_signals","entry_readiness",
@@ -17,6 +19,7 @@ def compact_dashboard(state):
     out["engines"]={}
     for name,account in state["engines"].items():
         model=pick(account,ACCOUNT)
+        model["health"]=health(account)
         model["trades"]=account.get("trades",[])[-12:]
         audit=account.get("entry_diagnostics")
         if audit is not None:
@@ -30,4 +33,5 @@ def compact_dashboard(state):
                                                             pending_count=len(runner.get("pending",[])))
         out["engines"][name]=model
     return out
+
 
