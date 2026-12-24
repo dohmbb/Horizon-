@@ -131,7 +131,7 @@ def copy_decision(account,intent,cash,books,now):
     """Mirror the selected strategy decision, not its simulated dollar debit.
     Use identical model risk budgets, actual buying power and tradable depth.
     The paper minimum already screened the signal; a smaller live bankroll may
-    place fewer whole contracts, but never breach the model's exposure cap."""
+    place fewer whole contracts, but never breach the model's hard exposure cap. Ultra Balanced may round up to one contract within that cap."""
     if intent.action=="SELL":return copy_sell(account,intent,cash,books,now)
     if account.get("reconciliation_required") or account["positions"]:return None,"Existing or unreconciled live position"
     b=books.get(intent.market_slug)
@@ -159,9 +159,19 @@ def copy_decision(account,intent,cash,books,now):
     if sb.asks[0][0]>limit+1e-9:return None,"Current ask above original model limit"
     depth_fraction=intent.model_position.get("displayed_depth_fraction",.25)
     cap=None if intent.strategy in ("Consensus Ultra","Ultra Opportunity",core.luxury_experiments.SPOT_RISK) else 500
+    # Ultra Balanced's normal price-dependent budget can be smaller than
+    # one indivisible contract on a small account. Allow exactly one at
+    # the original limit, only within the existing 2.5% maximum and peak
+    # floor. Never override its drawdown-triggered risk reduction.
+    exp=core.luxury_experiments
+    one=maximum_debit(1,limit,now)
+    if intent.strategy=="Ultra Balanced" and budget<one and v["equity"]>=.97*v["peak"]:
+        hard_cap=min(cash*exp.MAX_RISK,max(0.,cash-v["peak"]*(1-exp.STOP_DD)),cash)
+        if one<=hard_cap+1e-9:budget=one;cap=1
+    if budget+1e-9<one:return None,"Live risk budget below one contract including fees"
     # Same integer/fee/depth sweep as paper, with the real risk budget.
     n,g,fee=core.quote_buy(sb,budget,limit,now,quantity_cap=cap,participation=depth_fraction,min_cost=0.,worst_case_budget=True)
-    if not n:return None,"Live risk budget or displayed depth below one executable contract"
+    if not n:return None,"Insufficient executable displayed depth at model price limit"
     if edge_floor is not None and probability-(g+fee)/n<edge_floor-1e-9:return None,"Live fill fails fee-adjusted model edge"
     p=copy.deepcopy(intent.model_position);p.update(qty=n,price=g/n,cost=g+fee,fee=fee,execution_limit=limit,
         execution_model="live risk-sized proposal")

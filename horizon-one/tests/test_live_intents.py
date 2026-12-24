@@ -95,3 +95,29 @@ class ModelRiskSizing(unittest.TestCase):
         self.assertIsNone(d);self.assertIn("above",err)
         d,err=copy_decision(core.new_account(),i,.25,{c.slug:b},now)
         self.assertIsNone(d)
+
+    def test_ultra_balanced_small_account_one_contract_with_hard_caps(self):
+        from horizon.live_intents import Intent,copy_decision,maximum_debit
+        c=Contract("balanced",0,900,100.,True);now=300
+        for side in ("UP","DOWN"):
+            for price in (.80,.85,.90,.94):
+                b=Book([(round(price-.01,2),1000)],[(price,1000)],now,0,now)
+                p=core.position(c,side,20,20*price,.1,now,None,core.REVISION)
+                i=Intent("Ultra Balanced",core.REVISION,p["id"],c.slug,side,side=="UP",20,price,now,20*price,.1,p)
+                books={c.slug:b if side=="UP" else b.opposite()}
+                d,err=copy_decision(core.new_account(),i,40.,books,now)
+                self.assertIsNone(err);self.assertEqual(d.intent.qty,1)
+                self.assertEqual(d.intent.limit,price)
+                self.assertLessEqual(maximum_debit(1,price,now),1.)
+                for cash in (10.,20.):
+                    d,err=copy_decision(core.new_account(),i,cash,books,now)
+                    self.assertIsNone(d);self.assertIn("risk budget",err)
+                a=core.new_account();a.update(live_initialized=True,peak=42.)
+                d,err=copy_decision(a,i,40.,books,now)
+                self.assertIsNone(d);self.assertIn("risk budget",err)
+                a=core.new_account();a.update(live_initialized=True,peak=44.)
+                d,err=copy_decision(a,i,40.,books,now)
+                self.assertIsNone(d);self.assertIn("risk budget",err)
+                shallow=Book([(round(price-.01,2),3)],[(price,3)],now,0,now)
+                d,err=copy_decision(core.new_account(),i,40.,{c.slug:shallow if side=="UP" else shallow.opposite()},now)
+                self.assertIsNone(d);self.assertIn("depth",err)
