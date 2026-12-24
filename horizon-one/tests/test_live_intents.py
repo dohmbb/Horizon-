@@ -72,3 +72,20 @@ class LiveParity(unittest.TestCase):
         with self.assertRaises(ValueError):live.switch_preference(dict(state,unresolved_order="unknown"),"Consensus Scaled")
         with self.assertRaises(ValueError):live.switch_preference(state,"Echo Original")
 
+
+class AbsoluteCopySizing(unittest.TestCase):
+    def test_one_dollar_and_twenty_dollar_paper_orders_not_scaled(self):
+        from horizon.live_intents import Intent,copy_decision,copy_limit
+        c=Contract("copy",0,900,100.,True);now=300
+        b=Book([(.49,1000)],[(.50,1000)],now,0,now)
+        for qty in (2,40):
+            gross=qty*.5;fee=core.sweep_details(b.asks,qty,core.theta_at(now),participation=1.)[2]
+            p=core.position(c,"UP",qty,gross,fee,now,None,core.REVISION)
+            i=Intent("Ultra Opportunity",core.REVISION,p["id"],c.slug,"UP",True,qty,.50,now,gross,fee,p)
+            for cash in (25.,100.,10000.):
+                d,err=copy_decision(core.new_account(),i,cash,{c.slug:b},now)
+                self.assertIsNone(err);self.assertEqual(d.intent.qty,qty)
+                self.assertAlmostEqual(d.intent.modeled_gross+d.intent.modeled_fee,gross+fee)
+                self.assertLessEqual(copy_limit(d.intent,now)[1],gross+fee+.0100001)
+            d,err=copy_decision(core.new_account(),i,.25,{c.slug:b},now)
+            self.assertIsNone(d);self.assertIn("Insufficient",err)

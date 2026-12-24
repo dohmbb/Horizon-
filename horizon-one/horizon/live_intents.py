@@ -1,11 +1,12 @@
 """Shared-strategy live preparation, no network/order submission.
 
-Run the actual decision function on a separate account snapshot; return the
-exact modeled IOC order, or the same no-order state. The caller must never
-persist the modeled position as a real fill. Only confirmed venue executions
-can be reconciled into a real ledger. No references to the paper ledger.
+Capture immutable newly accepted paper entries for absolute-dollar live copies.
+Keep the independent planning helper for offline parity tests. Never persist a
+modeled position as a real fill: only confirmed venue executions enter the real
+ledger.
 """
 import copy,math
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from dataclasses import dataclass
 from . import luxury as core
 from .luxury_match import decision_key
@@ -60,6 +61,55 @@ def plan(strategy,account,markets,books,now):
                   limit,now,p["cost"]-p["fee"],p["fee"],copy.deepcopy(p),
                   decision_key(strategy,c["slug"],p["side"],"BUY",books[c["slug"]].exchange_ts) if c["slug"] in books else None)
     return Decision(strategy,v,intent,pre["peak"])
+
+def paper_entries(state,prior,books,now):
+    """Immutable copies of newly filled paper positions, not a fresh strategy run."""
+    out=[]
+    for name in SELECTABLE:
+        if name not in state["engines"] or name not in prior:continue
+        ids,pending=prior[name]
+        for p in state["engines"][name]["positions"]:
+            if p["id"] in ids:continue
+            c=p["contract"];b=books.get(c["slug"])
+            if not b or b.exchange_ts is None or not b.fresh(now):continue
+            leg=next((l for l in (pending or {}).get("legs",[]) if l["slug"]==c["slug"] and l["side"]==p["side"]),None)
+            limit=p.get("execution_limit",leg["limit"] if leg else None)
+            if limit is None:continue
+            out.append(Intent(name,core.REVISION,p["id"],c["slug"],p["side"],c["long_up"],p["qty"],limit,
+                now,p["cost"]-p["fee"],p["fee"],copy.deepcopy(p),
+                decision_key(name,c["slug"],p["side"],"BUY",b.exchange_ts)))
+    return tuple(out)
+
+def copy_limit(intent,now):
+    """Keep the paper contract count and constrain the maximum debit to the
+    paper all-in amount (one cent rounding tolerance). Never chase the price."""
+    q=Decimal(intent.qty);theta=Decimal(str(core.theta_at(now)))
+    target=Decimal(str(round(intent.modeled_gross+intent.modeled_fee,2)))+Decimal(".01")
+    ceiling=int((Decimal(str(intent.limit))*100).to_integral_value(rounding=ROUND_FLOOR))
+    for cents in range(min(99,ceiling),0,-1):
+        price=Decimal(cents)/100
+        fee=(q*theta*price*(1-price)).quantize(Decimal(".01"),rounding=ROUND_CEILING)
+        worst=q*price+fee
+        if worst<=target:return float(price),float(worst)
+    return None,None
+
+def copy_decision(account,intent,cash,books,now):
+    """Reserve the same quantity with no real-balance percentage rescaling.
+    Insufficient buying power skips the whole copy rather than resizing it."""
+    if account.get("reconciliation_required") or account["positions"]:return None,"Existing or unreconciled live position"
+    b=books.get(intent.market_slug)
+    if not b or not b.fresh(now) or now>=intent.model_position["contract"]["end"]:return None,"Paper entry expired before live submission"
+    limit,max_cost=copy_limit(intent,now)
+    if limit is None:return None,"Paper amount cannot be matched at venue price tick"
+    if not math.isfinite(cash) or cash+1e-9<max_cost:return None,"Insufficient live buying power to copy paper amount"
+    from dataclasses import replace
+    i=replace(intent,limit=limit)
+    v=copy.deepcopy(account);v["cash"]=cash;v["pending"]=None
+    core.mark(v,books,now);peak=v["peak"]
+    p=copy.deepcopy(i.model_position)
+    v["positions"].append(p);v["cash"]-=i.modeled_gross+i.modeled_fee;v["fees"]+=i.modeled_fee
+    v["last_entry"][i.market_slug]=now
+    return Decision(i.strategy,v,i,peak),None
 
 def reconcile(decision,*,qty,gross,fee,books,now):
     """Apply an explicitly confirmed terminal IOC result. No inferred fills.

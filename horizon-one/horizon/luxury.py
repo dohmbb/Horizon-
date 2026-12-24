@@ -878,6 +878,7 @@ def run(store):
     from . import luxury_forward
     from .live_control import Control
     from .live_worker import Runner
+    from .live_intents import paper_entries
     def live_leader():
         db=Postgres(store.pg,initialize=False,schema="horizon_six") if store.pg else sqlite3.connect(store.path+".luxury",timeout=2,isolation_level=None)
         try:return bool(db.execute("SELECT 1 FROM "+LEASE_TABLE+" WHERE id=1 AND owner=? AND expires>"+store.db_now,(store.owner,)).fetchone())
@@ -972,9 +973,10 @@ def run(store):
                 timing=latency_calibration.estimate(now,[sample for stream in streams.values() for sample in stream.latency_snapshot()])
                 audit_history={c.slug:streams[h].audit_snapshot(c) for h,c in contracts.items() if c}
                 s["runner_latency"]=timing
+                before_copy=luxury_match.before(s)
                 tick(s,markets,books,now,closed,calibration=timing,audit_history=audit_history)
+                copies=paper_entries(s,before_copy,books,now)
                 luxury_forward.tick(s,markets,books,now,closed)
-                runner.offer(markets,books,now)
                 s["last_tick"]=now;s["feeds"]=errors;s["status"]="Receiving verified market data" if books else "Waiting for verified market data"
                 active={c.slug for c in contracts.values() if c}
                 for slug in set(features.rows)-active:
@@ -998,9 +1000,11 @@ def run(store):
                        **({"spot_books":{k:asdict(v) for k,v in src.items() if k!="Polymarket US"}} if decision or trade else {})))
                     for c,b,f,src in observations if decision or trade or f.get("minute_event")==b.exchange_ts
                 ],decision,trade)
-                if not observations and not closed and not decision and not risk and now-last_saved<1:
+                if not observations and not closed and not decision and not risk and not copies and now-last_saved<1:
+                    runner.offer(markets,books,now)
                     wake.wait(1.);continue
                 store.save(s,observations,closed)
+                runner.offer(markets,books,now,copies)
                 last_saved=now;publish(s)
                 # Event-driven wake; no unconditional 250ms execution sleep.
                 wake.wait(1.)

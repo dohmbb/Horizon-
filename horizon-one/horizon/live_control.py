@@ -22,7 +22,7 @@ def save_runtime(db,s):
 
 def public(s,now,configured):
     healthy=0<=now-s["heartbeat"]<=15
-    return dict(enabled=bool(s["enabled"] and healthy),execution_available=bool(configured and healthy and s["ready"] and not s["unresolved"]),reason=s["reason"] if healthy else "Waiting for live worker",unresolved=bool(s["unresolved"]),event_diagnostics=s.get("event_diagnostics",{}),timing=s.get("timing",{}) if healthy and configured else {})
+    return dict(sizing_policy="paper-absolute",enabled=bool(s["enabled"] and healthy),execution_available=bool(configured and healthy and s["ready"] and not s["unresolved"]),reason=s["reason"] if healthy else "Waiting for live worker",unresolved=bool(s["unresolved"]),event_diagnostics=s.get("event_diagnostics",{}),timing=s.get("timing",{}) if healthy and configured else {})
 
 
 class ControlError(Exception):

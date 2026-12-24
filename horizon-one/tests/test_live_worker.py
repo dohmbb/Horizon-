@@ -3,8 +3,17 @@ from horizon.live_worker import Runner
 from horizon.live_control import Control,ControlError
 from horizon.live_execution import terminal
 from test_live_intents import fixture
+from horizon import luxury as core, luxury_match
+from horizon.live_intents import paper_entries
 
 SECRET="unit-test-only-owner"
+def copies_for(paper,name,sample):
+    markets,books,now=sample
+    state={"engines":{name:paper},"strategy_revision":core.REVISION}
+    prior=luxury_match.before(state)
+    core._strategy_tick(state,markets,books,now,[])
+    return paper_entries(state,prior,books,now)
+
 class FakeVenue:
     def __init__(self,mode="full"):
         self.mode=mode;self.orders=[];self.positions={};self.cash=1000.
@@ -29,10 +38,13 @@ class RunnerTests(unittest.TestCase):
             r.step(*samples[0]);self.assertTrue(ctrl.read()["execution_available"]);self.assertFalse(ctrl.read()["enabled"])
             self.assertFalse(venue.orders)
             ctrl.select(name,SECRET,True)
+            paper=core.new_account()
             for sample in samples:
-                clock[0]=sample[2];r.transaction(lambda s,_:s.update(heartbeat=clock[0]));r.step(*sample)
+                clock[0]=sample[2];r.transaction(lambda s,_:s.update(heartbeat=clock[0]))
+                r.offer(*sample,copies_for(paper,name,sample));r.step(*sample)
             self.assertEqual(len(venue.orders),1)
-            i=venue.orders[0];self.assertEqual(i.side,side);self.assertEqual(i.strategy,name);self.assertLessEqual(i.qty*i.limit,100.)
+            i=venue.orders[0];self.assertEqual(i.side,side);self.assertEqual(i.strategy,name);self.assertEqual(i.qty,paper["positions"][0]["qty"])
+            self.assertAlmostEqual(i.modeled_gross+i.modeled_fee,paper["positions"][0]["cost"])
             state=r.transaction(lambda s,_:s)
             if mode=="timeout":
                 self.assertTrue(state["unresolved"]);self.assertFalse(ctrl.read()["enabled"])
@@ -93,3 +105,36 @@ class WorkerRecoveryTests(unittest.TestCase):
             clock[0]=116.;r.step([],{},116)
             self.assertFalse(c.read()["enabled"]);self.assertFalse(r.venue.orders)
 
+
+class PaperDollarCopyTests(unittest.TestCase):
+    def test_same_paper_amount_across_live_balances_or_skip(self):
+        # Not a venue test: every submission uses FakeVenue.
+        name="Dislocation"
+        for cash,expected in ((10,False),(25,True),(100,True),(10000,True)):
+            with self.subTest(cash=cash),tempfile.TemporaryDirectory() as d:
+                first,second=list(fixture(name,"UP"));clock=[first[2]]
+                c=Control(d+"/db",env={"LIVE_RUNNER_PASSCODE":SECRET,"POLYMARKET_LIVE_TRADING":"1"},clock=lambda:clock[0])
+                v=FakeVenue();v.cash=cash;r=Runner(c,v,clock=lambda:clock[0]);r.initialize()
+                r.step([],{},clock[0]);c.select(name,SECRET,True)
+                paper=core.new_account()
+                for frame in (first,second):
+                    clock[0]=frame[2];r.transaction(lambda s,_:s.update(heartbeat=clock[0]))
+                    r.offer(*frame,copies_for(paper,name,frame));r.step(*frame)
+                self.assertEqual(bool(v.orders),expected)
+                if expected:
+                    i=v.orders[0];self.assertEqual(i.qty,paper["positions"][0]["qty"])
+                    self.assertAlmostEqual(i.modeled_gross+i.modeled_fee,paper["positions"][0]["cost"])
+                    from horizon.live_intents import copy_limit
+                    _,max_cost=copy_limit(i,clock[0])
+                    self.assertLessEqual(max_cost,i.modeled_gross+i.modeled_fee+.0100001)
+                else:self.assertIn("Insufficient",c.read()["reason"])
+
+    def test_no_replay_of_entry_while_off(self):
+        name="Ultra Opportunity";frame=next(fixture(name,"UP"));clock=[frame[2]]
+        with tempfile.TemporaryDirectory() as d:
+            c=Control(d+"/db",env={"LIVE_RUNNER_PASSCODE":SECRET,"POLYMARKET_LIVE_TRADING":"1"},clock=lambda:clock[0])
+            v=FakeVenue();r=Runner(c,v,clock=lambda:clock[0]);r.initialize();r.step([],{},clock[0])
+            paper=core.new_account();r.offer(*frame,copies_for(paper,name,frame))
+            clock[0]+=.1;c.select(name,SECRET,True)
+            r.step(*frame)
+            self.assertFalse(v.orders)

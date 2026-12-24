@@ -3,7 +3,8 @@ from horizon.live_events import DecisionInbox
 from horizon.live_worker import Runner
 from horizon.live_control import Control
 from horizon.feeds import Book
-from test_live_worker import FakeVenue,SECRET
+from test_live_worker import FakeVenue,SECRET,copies_for
+from horizon import luxury as core
 from test_live_intents import fixture
 from horizon.live_intents import SELECTABLE
 
@@ -54,10 +55,11 @@ class InboxTests(unittest.TestCase):
                     venue=BurstVenue()
                     runner=Runner(ctrl,venue,clock=lambda:clock[0]);runner.initialize()
                     runner.step([],{},clock[0]);ctrl.select(name,SECRET,True)
+                    paper=core.new_account()
                     for frame in (first,second):
                         clock[0]=frame[2]
                         runner.transaction(lambda s,_:s.update(heartbeat=clock[0]))
-                        runner.offer(*frame)
+                        runner.offer(*frame,copies_for(paper,name,frame))
                         def burst():
                             new=later(frame);clock[0]=new[2];runner.offer(*new)
                         venue.hook=burst
@@ -77,7 +79,8 @@ class InboxTests(unittest.TestCase):
                 venue=FakeVenue()
                 runner=Runner(ctrl,venue,clock=lambda:clock[0]);runner.initialize()
                 runner.step([],{},clock[0]);ctrl.select("Ultra Opportunity",SECRET,True)
-                runner.offer(*frame);runner.offer(*later(frame))
+                paper=core.new_account()
+                runner.offer(*frame,copies_for(paper,"Ultra Opportunity",frame));runner.offer(*later(frame))
                 clock[0]+=.15
                 runner.step(*later(frame))
                 self.assertEqual(len(venue.orders),1)

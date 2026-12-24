@@ -9,15 +9,24 @@ class DecisionInbox:
         self.latest=None
         self.queue=deque()
         self.opportunity_queue=deque()
+        self.copy_queue=deque()
+        self.copy_seen={}
         self.seen={}
         self.stats=dict(preserved=0,delivered=0,expired=0,overflow=0,pre_activation=0)
         self.opportunity_stats=dict(preserved=0,delivered=0,expired=0,overflow=0,pre_activation=0)
 
-    def offer(self, markets, books, at):
+    def offer(self, markets, books, at, paper_entries=()):
         # Market frame objects are created by the producer and never mutated.
         frame=(tuple(markets),dict(books),at)
         with self.lock:
             self.latest=frame
+            self.copy_seen={k:t for k,t in self.copy_seen.items() if at-t<120}
+            for entry in paper_entries:
+                key=(entry.strategy,entry.order_id)
+                if key in self.copy_seen:continue
+                self.copy_seen[key]=at
+                if len(self.copy_queue)>=self.capacity:self.copy_queue.popleft()
+                self.copy_queue.append((frame,entry))
             self.seen={k:t for k,t in self.seen.items() if at-t<120}
             for opportunity,queue,stats in ((False,self.queue,self.stats),(True,self.opportunity_queue,self.opportunity_stats)):
                 keys=[]
@@ -60,6 +69,16 @@ class DecisionInbox:
                 return (good,{c.slug:b for c,b,f in good},at)
             if self.latest is not None and self.latest[2]>=floor:
                 return self.latest
+            return None
+
+    def take_copy(self,now,floor,strategy):
+        with self.lock:
+            while self.copy_queue:
+                frame,entry=self.copy_queue.popleft()
+                markets,books,at=frame
+                b=books.get(entry.market_slug)
+                if entry.strategy!=strategy or at<floor or entry.decision_at<floor or not b or not b.fresh(now) or now>=entry.model_position["contract"]["end"]:continue
+                return frame,entry
             return None
 
     def diagnostics(self):

@@ -1,12 +1,12 @@
 """Single live execution worker, fed asynchronously by the paper leader.
 An immutable outbox is committed before a POST. An uncertain POST is never retried.
 """
-import copy,math,threading,time,uuid
-from dataclasses import asdict,replace
+import copy,threading,time,uuid
+from dataclasses import asdict
 from . import luxury as core
 from .live_control import Control,TABLE,runtime,save_runtime
 from .live_execution import Venue,terminal,safe_failure
-from .live_intents import Decision,Intent,plan,reconcile
+from .live_intents import Decision,Intent,copy_decision,reconcile
 from .live_events import DecisionInbox
 
 class Runner:
@@ -47,8 +47,8 @@ class Runner:
     def start(self):
         self.thread=threading.Thread(target=self.run,daemon=True,name="real-execution")
         self.thread.start()
-    def offer(self,markets,books,now):
-        self.inbox.offer(markets,books,now);self.mail=(markets,books,now);self.wake.set()
+    def offer(self,markets,books,now,paper_entries=()):
+        self.inbox.offer(markets,books,now,paper_entries);self.mail=(markets,books,now);self.wake.set()
     def shutdown(self):
         self.stop.set();self.wake.set()
         if self.thread:self.thread.join(1)
@@ -121,6 +121,10 @@ class Runner:
         delivery=self.inbox.take(now,old.get("event_floor",0),opportunity=old["control_selected"]=="Ultra Opportunity")
         if delivery is not None:markets,books,_feed_time=delivery
         elif self.mail is not None or _feed_time<old.get("event_floor",0):markets,books=[],{}
+        copied=self.inbox.take_copy(now,old.get("event_floor",0),old["control_selected"]) if old["enabled"] else None
+        entry=None
+        if copied:
+            (markets,books,_feed_time),entry=copied
         event_stats=self.inbox.diagnostics()
         # Settlement must be both official and absent from venue inventory.
         resolved={}
@@ -166,28 +170,23 @@ class Runner:
                 s["reason"]="Ready · live orders OFF";return None
             if expected:
                 s["reason"]="Existing model position awaiting official settlement";return None
+            if entry is None:
+                s["reason"]="Waiting for selected paper model's next entry";return None
+            if entry.strategy!=selected or entry.decision_at<s.get("event_floor",0):return None
+            seen=s.setdefault("copied_paper_ids",[])
+            identity=entry.strategy+":"+entry.order_id
+            if identity in seen:return None
+            seen.append(identity);del seen[:-250]
             a=s["accounts"].setdefault(selected,core.new_account())
             if not a.get("live_initialized"):
                 a.update(cash=cash,peak=cash,live_initialized=True)
             a["cash"]=cash
             plan_started=time.perf_counter()
-            d=plan(selected,a,markets,books,self.clock())
+            d,reason=copy_decision(a,entry,cash,books,self.clock())
             s["timing"]["model_ms"]=round((time.perf_counter()-plan_started)*1000,2)
-            if d.intent is None:
-                s["accounts"][selected]=d.next_account;s["reason"]=d.next_account["reason"];return None
+            if d is None:
+                s["reason"]=reason;return None
             i=d.intent
-            # Do not spend more than the model's budget or 10% of actual funds,
-            # even if all shares fill at the limit. Fees use the schedule's
-            # maximum per-share taker fee, plus cent rounding.
-            pending=a.get("pending")
-            b=core.ultra_execution_budget(a,i.limit,now,(pending or {}).get("execution_policy",core.ULTRA_LEGACY_POLICY)) if selected=="Consensus Ultra" else core.entry_budget(selected,a,i.limit)
-            if pending:b=min(b,pending["budget"])
-            cap=min(b,cash*.10)
-            qty=min(i.qty,max(0,math.floor((cap-.01)/(i.limit+core.theta_at(now)/4))))
-            if qty<=0 or qty*i.limit<core.MIN_COST:
-                s["accounts"][selected]=reconcile(d,qty=0,gross=0.,fee=0.,books=books,now=now)
-                s["reason"]="No order within live balance and model exposure";return None
-            if qty<i.qty:d.intent=replace(i,qty=qty)
             u={"token":uuid.uuid4().hex,"epoch":s["epoch"],"decision":asdict(d),"venue_id":None,"reserved_at":self.clock()}
             s["unresolved"]=u;s["reason"]="Live IOC reserved";return u
         u=self.transaction(decide)
