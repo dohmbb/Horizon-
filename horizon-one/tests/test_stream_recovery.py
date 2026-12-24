@@ -35,15 +35,17 @@ class RecoveryTests(unittest.TestCase):
         stream.error=None
         self.assertIsNone(stream.snapshot(c)[0])
         self.assertIn("stale",stream.snapshot(c)[1])
-    def test_healthy_quiet_socket_is_not_reconnected_before_book_expires(self):
+    def test_socket_recovers_before_execution_book_expires(self):
         # Heartbeats can keep the connection alive, never the execution quote.
-        self.assertFalse(reconnect_needed(108,107,100,100,True))
+        self.assertFalse(reconnect_needed(105,104,100,100,True))
+        self.assertTrue(reconnect_needed(106,105,100,100,True))
         self.assertTrue(reconnect_needed(125,124,100,100,True))
         self.assertTrue(reconnect_needed(113,112,100,100,True))
         self.assertTrue(reconnect_needed(131,130,100,100,True))
         self.assertTrue(reconnect_needed(113,100,100,100,True))
         self.assertTrue(reconnect_needed(116,115,100,100,False))
-        self.assertFalse(reconnect_needed(108,107,100,100,False))
+        self.assertFalse(reconnect_needed(105,104,100,100,False))
+        self.assertTrue(reconnect_needed(106,105,100,100,False))
 
     def test_close_diagnostics_never_include_raw_error(self):
         e=RuntimeError("SECRET")
@@ -57,4 +59,5 @@ class RecoveryTests(unittest.TestCase):
             "transact_time":stamp,"bids":[{"px":{"value":".4"},"qty":"10"}],
             "offers":[{"px":{"value":".6"},"qty":"10"}]}},c,now)
         self.assertTrue(b.fresh(now));self.assertAlmostEqual(b.exchange_ts,now-.25,places=5)
+
 

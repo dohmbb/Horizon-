@@ -16,7 +16,7 @@ def epoch(s):
     return dt.timestamp()
 def get(url,with_headers=False):
     t=time.time()
-    with urlopen(Request(url,headers={"User-Agent":"HorizonOne-paper/0.3","Accept":"application/json","Cache-Control":"no-cache"}),timeout=4) as r:
+    with urlopen(Request(url,headers={"User-Agent":"HorizonOne-paper/0.3","Accept":"application/json","Cache-Control":"no-cache, no-store, max-age=0","Pragma":"no-cache"}),timeout=4) as r:
         data=json.load(r);headers=dict(r.headers.items())
     received=time.time()
     return (data,received,received-t,headers) if with_headers else (data,received,received-t)
@@ -73,14 +73,14 @@ def parse_market(m,now,require_open=True,expected_duration=None):
     expected_slug=f"btc-updown-{horizon}-"+datetime.fromtimestamp(start,timezone.utc).strftime("%Y-%m-%d-%H%Mz") if horizon else None
     if (a["asset"]["symbol"].lower()!="btc" or horizon is None or start%duration!=0
         or slug not in (expected_slug,"cpc-"+expected_slug) or
-        (expected_duration is not None and duration!=expected_duration)
-        or (a.get("horizon") not in (None,horizon))):
+        (expected_duration is not None and duration!=expected_duration)):
         raise ValueError("Not a verified BTC up/down contract for requested duration")
     if duration in HORIZONS:
         rule=str(m.get("description","")).lower()
         if a.get("marketType")!="ASSET_PRICE_MARKET_TYPE_UP_DOWN" or not all(x in rule for x in ("settle to up if","greater than or equal to","settle to down","60 brti prices","simple average","rounded to the nearest 2 decimal")):
             raise ValueError("Settlement averaging terms not verified")
     if require_open and (not start<=now<end or not m.get("active") or m.get("closed") or a.get("pendingPriceToBeat") is True): raise ValueError("Contract not open")
+    if a.get("priceToBeat") is None:raise ValueError("Official price to beat pending")
     strike=money(a["priceToBeat"])
     if strike<=0: raise ValueError("Missing official price to beat")
     sides=m["marketSides"]; longs=[s for s in sides if s.get("long") is True]; shorts=[s for s in sides if s.get("long") is False]
@@ -97,26 +97,67 @@ def parse_market(m,now,require_open=True,expected_duration=None):
         long_up=labels[0]=="yes"
     else:raise ValueError("Unverified Up/Down labels")
     return Contract(slug,start,end,strike,long_up)
+class DiscoveryUnavailable(ValueError):
+    """Only locally authored diagnostics, never arbitrary response bodies."""
+
+_DISCOVERY_REASONS={"Unverified settlement index","Not a verified BTC up/down contract for requested duration","Settlement averaging terms not verified","Contract not open","Official price to beat pending","Missing official price to beat","Unverified sides","Cannot establish Yes/No orientation from terms","Unverified Up/Down labels"}
+
+def discovery_reason(ex):
+    if isinstance(ex,HTTPError):return "HTTP "+str(ex.code)
+    if isinstance(ex,ValueError) and str(ex) in _DISCOVERY_REASONS:return str(ex)
+    return type(ex).__name__
+
+def discovery_interval(now,duration,has_contract=False):
+    # Exchange may publish the official price to beat a few seconds after rollover.
+    return 15 if has_contract or now%duration>=60 else 2
+
 def discover(now,duration=MARKET_SECONDS):
     if duration not in HORIZONS:raise ValueError("Unsupported contract duration")
     start=datetime.fromtimestamp(math.floor(now/duration)*duration,timezone.utc)
     slug="btc-updown-"+HORIZONS[duration]+"-"+start.strftime("%Y-%m-%d-%H%Mz")
-    # Event and market slugs can differ; only accept validated market metadata.
     errors=[]
+    def verify(m):
+        return parse_market(m,now,expected_duration=duration)
     def retrieve(s):
-        d,_,_=get(PM+"/market/slug/"+quote(s))
-        return parse_market(d["market"],now,expected_duration=duration)
-    try:return retrieve("cpc-"+slug)
-    except Exception as e:errors.append(str(e))
-    candidates=[slug]
-    try:
-        d,_,_=get(PM+"/events/slug/"+quote(slug));e=d.get("event",d)
-        candidates.extend(m["slug"] for m in e.get("markets",[]) if "slug" in m)
-    except Exception as e:errors.append(str(e))
-    for s in dict.fromkeys(candidates):
-        try:return retrieve(s)
-        except Exception as e:errors.append(str(e))
-    raise ValueError(HORIZONS[duration]+" contract not verified: "+"; ".join(errors))
+        d,_,_=get(PM+"/market/slug/"+quote(s,safe=""))
+        return verify(d["market"])
+    def attempt(label,fn):
+        try:return fn()
+        except Exception as ex:errors.append(label+": "+discovery_reason(ex))
+    found=attempt("canonical",lambda:retrieve("cpc-"+slug))
+    if found:return found
+    # A verified identity with a pending official strike should be retried,
+    # not substituted with a guessed contract or strike.
+    if errors[-1].endswith("Official price to beat pending"):
+        raise DiscoveryUnavailable(errors[-1])
+    found=attempt("alternate",lambda:retrieve(slug))
+    if found:return found
+    def event():
+        d,_,_=get(PM+"/events/slug/"+quote(slug,safe=""));e=d.get("event",d)
+        for m in e.get("markets",[]):
+            if m.get("slug") not in (slug,"cpc-"+slug):continue
+            found=attempt("event metadata",lambda:verify(m))
+            if found:return found
+        raise DiscoveryUnavailable("No verified market in event")
+    found=attempt("event",event)
+    if found:return found
+    # Official filtered listing is an independent discovery route; only exact
+    # current-window candidates with full verified settlement metadata qualify.
+    for offset in (0,100):
+        try:
+            d,_,_=get(PM+f"/markets?active=true&closed=false&categories=crypto&limit=100&offset={offset}")
+            rows=d.get("markets",[])
+            for m in rows:
+                if m.get("slug") not in (slug,"cpc-"+slug):continue
+                found=attempt("listing metadata",lambda:verify(m))
+                if found:return found
+                # Listings can omit details; retry the specific listed identity.
+                found=attempt("listed detail",lambda:retrieve(m["slug"]))
+                if found:return found
+            if len(rows)<100:break
+        except Exception as ex:
+            errors.append("listing: "+discovery_reason(ex));break
+    raise DiscoveryUnavailable(HORIZONS[duration]+" contract not verified; "+"; ".join(dict.fromkeys(errors)))
 def http_age(headers,received):
     """Reject snapshots without a verifiable HTTP age; never retimestamp exchange data."""
     h={k.lower():v for k,v in headers.items()}
@@ -245,5 +286,6 @@ def parse_reference_history(d,start,end):
         if price<=0 or n<0:raise ValueError("Invalid reference candle")
         rows[t]={"timestamp":t,"close":price,"tickCount":n}
     return [rows[t] for t in sorted(rows)]
+
 
 

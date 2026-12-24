@@ -4,7 +4,7 @@ from collections import deque
 from dataclasses import asdict
 from statistics import median, NormalDist
 from concurrent.futures import ThreadPoolExecutor
-from .feeds import Contract, discover, settlement
+from .feeds import Contract, discover, settlement, DiscoveryUnavailable, discovery_interval
 from .model import sweep_details
 from .luxury_quote_policy import RULES,active_rule,allowed_contract,qualifies,confirmation,theta_at,CONSENSUS_LANES
 from .storage import Postgres
@@ -890,12 +890,17 @@ def run(store):
     runner.start()
     maintenance=luxury_retention.Maintenance(store.pg,snapshot) if store.pg else None
     try:
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool, ThreadPoolExecutor(max_workers=2) as short_discovery, ThreadPoolExecutor(max_workers=2) as hour_discovery:
+            discovery_pools={900:short_discovery,3600:hour_discovery};windows={}
             while True:
                 now=time.time();wake.clear();observations=[];closed=[];markets=[];books={};errors={}
                 prior_decision=luxury_retention.decision_signature(s);prior_risk=luxury_retention.decision_signature(s,True);prior_trade=luxury_retention.trade_signature(s)
                 for h in streams:
-                    c=contracts[h]
+                    c=contracts[h];window=int(now//h)
+                    if windows.get(h)!=window:
+                        windows[h]=window;due[h]=0;missing_since[h]=None;discovery_errors.pop(h,None)
+                        old=lookups.pop(h,None)
+                        if old:old.cancel()
                     if c and now>=c.end:contracts[h]=None
                     if h in lookups and lookups[h].done():
                         try:
@@ -906,6 +911,7 @@ def run(store):
                                 try:features.minutes[found.slug]=store.recent_minutes(found,now)
                                 except Exception as ex:
                                     errors["history "+str(h)]=type(ex).__name__
+                        except DiscoveryUnavailable as ex:discovery_errors[h]=str(ex)
                         except Exception as ex:discovery_errors[h]="Contract discovery failed ("+type(ex).__name__+")"
                         del lookups[h]
                     # If the exchange closes/replaces a discovered contract or
@@ -913,7 +919,7 @@ def run(store):
                     # Never discard a still-valid subscription or invent a quote.
                     refresh=missing_since[h] is not None and now-missing_since[h]>=15
                     if (not contracts[h] or refresh) and h not in lookups and now>=due[h]:
-                        due[h]=now+(15 if contracts[h] else 5);lookups[h]=pool.submit(discover,now,h)
+                        due[h]=now+discovery_interval(now,h,bool(contracts[h]));lookups[h]=discovery_pools[h].submit(discover,now,h)
                     streams[h].set_contract(contracts[h]);recovery[h].set_contract(contracts[h])
                 hourly,err=recovery[3600].snapshot(contracts[3600]);errors.update({"hourly "+k:v for k,v in err.items()})
                 features.opportunity_spot.observe(hourly,time.time())

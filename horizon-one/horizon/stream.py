@@ -54,13 +54,10 @@ def safe_socket_error(ex):
     return type(ex).__name__+detail
 
 def reconnect_needed(now,last_message,last_advance,subscribed,has_book):
-    """Socket health and price freshness are separate. A quiet healthy socket
-    is restarted only after its original execution quote has expired.
-    Execution continues to require the original eight-second book freshness.
-    """
-    if now-last_message>12:return True
-    if not has_book:return now-subscribed>15
-    return now-last_advance>12
+    """Recover before the unchanged eight-second execution freshness cutoff."""
+    if now-last_message>=6:return True
+    if not has_book:return now-subscribed>=6
+    return now-last_advance>=6
 
 class MarketStream:
     def __init__(self,wake=None):
@@ -95,7 +92,7 @@ class MarketStream:
             usable=False
             try:
                 from websockets.sync.client import connect
-                with connect(URI,additional_headers=auth_headers(),open_timeout=6,close_timeout=1,ping_interval=10,ping_timeout=10,max_size=16*1024*1024) as ws:
+                with connect(URI,additional_headers=auth_headers(),open_timeout=4,close_timeout=1,ping_interval=10,ping_timeout=10,max_size=16*1024*1024) as ws:
                     ws.send(json.dumps(subscribe_message(c.slug,wire)))
                     subscribed=last_message=last_advance=time.monotonic();last_exchange=None;last_rtt=0.
                     with self.lock:
@@ -111,7 +108,7 @@ class MarketStream:
                                 self.rtt_samples.append((time.time(),rtt));last_rtt=rtt
                         if reconnect_needed(time.monotonic(),last_message,last_advance,subscribed,usable):
                             raise TimeoutError("Inactive market stream")
-                        try:raw=ws.recv(timeout=1)
+                        try:raw=ws.recv(timeout=.5)
                         except TimeoutError:continue
                         received=time.time();last_message=time.monotonic();msg=json.loads(raw)
                         if not isinstance(msg,dict):raise ValueError("Invalid market frame")
@@ -156,6 +153,7 @@ class MarketStream:
                 if not usable:wire="sdk" if wire=="documented" else "documented"
                 status=getattr(getattr(ex,"response",None),"status_code",None)
                 self.stop_event.wait(30 if status in (401,403) else backoff);backoff=min(4,backoff*2)
+
 
 
 
