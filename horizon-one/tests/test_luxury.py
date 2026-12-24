@@ -134,7 +134,7 @@ class LuxuryTest(unittest.TestCase):
         self.assertLessEqual(n,10)
     def test_ultra_drawdown_recovery_isolated_and_capped(self):
         s=init();v=s["engines"]["Consensus Ultra"];v["cash"]=840.
-        other=s["engines"]["Consensus Medium"];other["cash"]=840.
+        other=s["engines"]["Consensus Scaled"];other["cash"]=840.
         a=c("recovery",100,900)
         for t in (240,300):
             book=b(t,.83,1000)

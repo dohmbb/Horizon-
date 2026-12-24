@@ -13,7 +13,7 @@ from . import luxury_match,luxury_latency,luxury_readiness,luxury_retention,luxu
 
 VERSION="luxury-1.0-paper"
 NAMES=("Dislocation","Echo Original","Echo Revised","Exhaustion","Curvature","Spread","Paradox","Clock","Consensus","Consensus Scaled","Consensus Medium","Consensus High","Consensus Ultra","Ultra Opportunity","Path")+luxury_experiments.NAMES
-RETIRED_MODELS=frozenset(("Echo Original","Consensus High"))
+RETIRED_MODELS=frozenset(("Echo Original","Consensus","Consensus Medium","Consensus High"))
 SCALED_NAME="Consensus Scaled"
 SCALED_POLICY="consensus-scaled-3-5-7-v1"
 CAP=.02
@@ -556,12 +556,13 @@ def quote_buy(book,budget,limit,now,quantity_cap=500,*,participation=.25):
         if n and MIN_COST<=g+fee<=budget+1e-9:return n,g,fee
     return 0,0.,0.
 
-def ultra_opportunity_tick(v,markets,now):
+def ultra_opportunity_tick(v,markets,now,*,budget_fn=None):
     """Independent forward paper experiment; no shared cash or veto of Ultra.
     New signals execute a read-only IOC proxy on the qualifying fresh quote.
     Existing intents retain their recorded 5/60-second research protocol.
     """
     name="Ultra Opportunity";v["mode"]="experimental opportunity paper"
+    if budget_fn is None:budget_fn=lambda account,limit,t:entry_budget(name,account)
     events=v.setdefault("last_events",{})
     for c,b,f in markets:
         if c.end-c.start==900 and b.exchange_ts>events.get(c.slug,0):
@@ -588,7 +589,7 @@ def ultra_opportunity_tick(v,markets,now):
             sb=b if l["side"]=="UP" else b.opposite()
             edge=q.get("proxy_edge")
             required=.025 if d.get("caution") else .015
-            budget=min(entry_budget(name,v),intent["budget"])
+            budget=min(budget_fn(v,l["limit"],now),intent["budget"])
             if (c.end-now>=8 and edge is not None and edge>=required
                 and sb.asks[0][0]-sb.bids[0][0]<=.04+1e-9
                 and v["equity_verified"] and v["equity"]>=.85*v["peak"]):
@@ -626,7 +627,7 @@ def ultra_opportunity_tick(v,markets,now):
         # is a current-book paper proxy, NOT an actual venue acknowledgment.
         sb=b if side=="UP" else b.opposite()
         limit=q["ask"];prob=q.get("proxy_probability")
-        budget=entry_budget(name,v);required=.04 if d.get("caution") else .03
+        budget=budget_fn(v,limit,now);required=.04 if d.get("caution") else .03
         n,g,fee=quote_buy(sb,budget,limit,now,quantity_cap=None)
         if n and prob is not None and prob-(g+fee)/n>=required and c.end-now>=8:
             p=position(c,side,n,g,fee,now,None,REVISION+":opportunity-ioc")

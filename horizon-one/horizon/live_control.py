@@ -56,6 +56,15 @@ class Control:
             db.execute(f"CREATE TABLE IF NOT EXISTS {RUNTIME} (id INTEGER PRIMARY KEY,payload TEXT NOT NULL)")
         if not db.execute(f"SELECT 1 FROM {RUNTIME} WHERE id=1").fetchone():
             db.execute(f"INSERT INTO {RUNTIME} (id,payload) VALUES (1,?)",(json.dumps(empty_runtime()),))
+        # Retire a saved legacy selection without dropping positions, unresolved
+        # execution reservations or historical account data. Never auto-arm.
+        chosen=db.execute(f"SELECT selected FROM {TABLE} WHERE id=1").fetchone()[0]
+        if chosen not in SELECTABLE:
+            state=runtime(db)
+            state.update(enabled=False,ready=False,epoch=state["epoch"]+1,event_floor=self.clock(),reason="Retired model; live runner OFF")
+            for account in state["accounts"].values():account["pending"]=None
+            save_runtime(db,state)
+            db.execute(f"UPDATE {TABLE} SET selected=?,changed=? WHERE id=1",(DEFAULT,self.clock()))
     def configured(self):
         return len(self.env.get("LIVE_RUNNER_PASSCODE",""))>=12 and self.env.get("POLYMARKET_LIVE_TRADING")=="1"
     def read(self,db=None):
@@ -69,7 +78,8 @@ class Control:
                     row=None
                 else:raise
             s=json.loads(row[2]) if row and row[2] else empty_runtime()
-            return {"selected":row[0] if row else DEFAULT,"changed":row[1] if row else 0,
+            if row and row[0] not in SELECTABLE:s.update(enabled=False,ready=False,reason="Retired model; live runner OFF")
+            return {"selected":row[0] if row and row[0] in SELECTABLE else DEFAULT,"changed":row[1] if row else 0,
                     **public(s,self.clock(),self.configured()),
                     "owner_configured":len(self.env.get("LIVE_RUNNER_PASSCODE",""))>=12}
         finally:

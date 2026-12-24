@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from . import luxury as core
 from .luxury_match import decision_key
 
-SELECTABLE=("Dislocation","Echo Revised","Consensus","Consensus Scaled","Consensus Medium","Consensus Ultra","Ultra Opportunity")
+SELECTABLE=("Dislocation","Echo Revised","Consensus Scaled","Consensus Ultra","Ultra Opportunity")
 @dataclass(frozen=True)
 class Intent:
     strategy:str

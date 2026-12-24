@@ -40,8 +40,11 @@ class RosterTest(unittest.TestCase):
         for mid,prior,side in ((.83,.79,"UP"),(.17,.21,"DOWN"),(.85,.81,"UP"),(.88,.84,"UP")):
             s=core.init();c=Contract("q",2700,3600,100,True)
             events=[]
-            for t in (3180,3240):step(s,c,t,mid,prior,events=events)
-            scaled=s["engines"][core.SCALED_NAME];low=s["engines"]["Consensus"]
+            archived={"engines":{"Consensus":core.new_account()},"strategy_revision":core.REVISION}
+            for t in (3180,3240):
+                step(s,c,t,mid,prior,events=events)
+                b=quote(t,mid);core._strategy_tick(archived,[(c,b,feature(t,c,prior))],{c.slug:b},t,[],retired_models=frozenset())
+            scaled=s["engines"][core.SCALED_NAME];low=archived["engines"]["Consensus"]
             a,b=scaled["positions"][0],low["positions"][0]
             self.assertEqual(a["side"],side);self.assertEqual(a["at"],b["at"]);self.assertEqual(a["price"],b["price"])
             self.assertGreater(a["qty"],b["qty"]);self.assertLessEqual(a["cost"],70)

@@ -43,7 +43,7 @@ class RunnerTests(unittest.TestCase):
             self.assertIsNone(state["unresolved"])
             expected=i.qty if mode=="full" else i.qty//2 if mode=="partial" else 0
             self.assertEqual(sum(p["qty"] for p in state["accounts"][name]["positions"]),expected)
-            ctrl.select("Consensus Scaled" if name!="Consensus Scaled" else "Consensus",SECRET,False)
+            ctrl.select("Consensus Scaled" if name!="Consensus Scaled" else "Dislocation",SECRET,False)
             self.assertFalse(ctrl.read()["enabled"])
             self.assertEqual(len(venue.orders),1)
     def test_each_model_both_directions(self):
@@ -58,7 +58,7 @@ class RunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             c=Control(d+"/db",env={"LIVE_RUNNER_PASSCODE":SECRET})
             r=Runner(c,FakeVenue());r.initialize();r.step([],{},0)
-            with self.assertRaises(ControlError):c.select("Consensus",SECRET,True)
+            with self.assertRaises(ControlError):c.select("Dislocation",SECRET,True)
             self.assertFalse(c.read()["execution_available"])
 
 
@@ -89,7 +89,7 @@ class WorkerRecoveryTests(unittest.TestCase):
             clock=[100.]
             c=Control(d+"/db",env={"LIVE_RUNNER_PASSCODE":SECRET,"POLYMARKET_LIVE_TRADING":"1"},clock=lambda:clock[0])
             r=Runner(c,FakeVenue(),clock=lambda:clock[0]);r.initialize();r.step([],{},100)
-            c.select("Consensus",SECRET,True)
+            c.select("Dislocation",SECRET,True)
             clock[0]=116.;r.step([],{},116)
             self.assertFalse(c.read()["enabled"]);self.assertFalse(r.venue.orders)
 

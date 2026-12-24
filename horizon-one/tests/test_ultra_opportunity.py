@@ -139,3 +139,47 @@ class ShortConfirmationSafetyTests(unittest.TestCase):
             lux.tick(s,[(c,b,f)],{c.slug:b},t,[])
         self.assertFalse(v["positions"]);self.assertEqual(v["misses"],1);self.assertEqual(v["cash"],1000)
 
+
+class UltraSpotRiskTests(unittest.TestCase):
+    def market(self,c,t,mid,spot,qty=2000):
+        b=book(t,mid,qty);f=dict(minute=t//60,minute_event=t,prior_mid=mid,vol_returns=12,sigma=.0001,predictions={})
+        f["ultra_opportunity"]=radar(c,b,f,{"a":book(t,spot),"b":book(t,spot)},t)
+        return c,b,f
+
+    def test_independent_risk_entry_exit_and_no_reentry(self):
+        for side,mid,spot in (("UP",.65,102.),("DOWN",.35,98.)):
+            c=Contract("risk",0,900,100.,True);s=lux.init()
+            r=s["engines"]["Ultra Spot Risk"];o=s["engines"]["Ultra Opportunity"]
+            def step(t,value,qty=2000,reused=False):
+                m=self.market(c,t,mid,value,qty)
+                if reused:m[2]["reused_event"]=True
+                lux.tick(s,[m],{c.slug:m[1]},t,[])
+            step(240,spot)
+            self.assertEqual(r["positions"][0]["side"],side)
+            self.assertEqual(o["positions"][0]["side"],side)
+            self.assertLess(r["positions"][0]["cost"],o["positions"][0]["cost"])
+            self.assertGreaterEqual(r["positions"][0]["cost"],10)
+            step(250,200-spot) # minimum hold period
+            self.assertTrue(r["positions"])
+            step(260,200-spot,qty=4) # insufficient depth
+            self.assertTrue(r["positions"])
+            step(265,200-spot,reused=True)
+            self.assertTrue(r["positions"])
+            step(270,200-spot)
+            self.assertFalse(r["positions"]);self.assertTrue(o["positions"])
+            self.assertEqual(len(r["trades"]),1)
+            step(280,spot)
+            self.assertFalse(r["positions"])
+
+    def test_additive_migration_and_budget(self):
+        from horizon.luxury_experiments import spot_risk_budget
+        from horizon.live_intents import SELECTABLE
+        s=lux.init();o=s["engines"]["Ultra Opportunity"];o["cash"]=1010.
+        s["engines"].pop("Ultra Spot Risk")
+        lux.migrate_echo(s)
+        r=s["engines"]["Ultra Spot Risk"]
+        self.assertIs(s["engines"]["Ultra Opportunity"],o)
+        self.assertEqual(r["cash"],1000.)
+        self.assertNotIn("Ultra Spot Risk",SELECTABLE)
+        self.assertLessEqual(spot_risk_budget(r,.40,240),25.)
+        self.assertLess(spot_risk_budget(r,.85,240),spot_risk_budget(r,.60,240))

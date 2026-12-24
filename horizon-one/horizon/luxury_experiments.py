@@ -3,7 +3,8 @@ import math
 from .luxury_quote_policy import RULES, qualifies, confirmation, theta_at
 from .model import sweep_details
 
-NAMES=("Dip Buyer Plus","Ultra Balanced","Reversal","Adaptive")
+SPOT_RISK="Ultra Spot Risk"
+NAMES=("Dip Buyer Plus","Ultra Balanced","Reversal","Adaptive",SPOT_RISK)
 MIN_COST=10.
 MAX_RISK=.025
 STOP_DD=.08
@@ -56,7 +57,40 @@ def record(v,reason):
     counts=v.setdefault("confirmation_diagnostics",{})
     counts[reason]=counts.get(reason,0)+1
 
+def spot_risk_budget(v,ask,now):
+    """Exploratory replay policy: reduce cost-at-risk when upside is smaller."""
+    if not 0<ask<1:return 0.
+    cost=ask+theta_at(now)*ask*(1-ask)
+    return max(0.,v["cash"]*min(.025,.008+.035*(1-cost)))
+
+def spot_risk_tick(v,markets,now,events):
+    from . import luxury as core
+    had_position=bool(v["positions"])
+    core.ultra_opportunity_tick(v,markets,now,budget_fn=spot_risk_budget)
+    v["mode"]="experimental paper only"
+    if not had_position:
+        for p in v["positions"]:p["execution_policy"]="ultra-spot-risk-v1"
+        return
+    mapping={c.slug:(c,b,f) for c,b,f in markets}
+    for p in list(v["positions"]):
+        entry=mapping.get(p["contract"]["slug"])
+        if not entry:continue
+        c,b,f=entry
+        d=f.get("ultra_opportunity") or {}
+        if c.end-now<=2 or now-p["at"]<15 or f.get("reused_event") or not b.fresh(now):continue
+        if d.get("event")!=b.exchange_ts or not d.get("fresh_venues") or not d.get("spot_venues") or d.get("spot_z") is None:continue
+        probability=d.get("sides",{}).get(p["side"],{}).get("proxy_probability")
+        if not isinstance(probability,(int,float)) or not math.isfinite(probability) or not 0<=probability<=1:continue
+        sb=b if p["side"]=="UP" else b.opposite()
+        qty,g,fee,_=sweep_details(sb.bids,p["qty"],theta_at(now),participation=.25,side="SELL")
+        if qty!=p["qty"] or qty<=0:continue
+        payout=g-fee
+        if payout/qty>probability+.02:
+            core.close(v,p,qty,payout,fee,now,"Executable sale > fresh spot proxy hold value",events,SPOT_RISK)
+            v["reason"]="Paper exit at executable bid depth"
+
 def tick(name,v,markets,books,now,events):
+    if name==SPOT_RISK:return spot_risk_tick(v,markets,now,events)
     from . import luxury as core
     v["mode"]="experimental paper only"
     v["last_entry"]={k:t for k,t in v["last_entry"].items() if now-t<7200}
