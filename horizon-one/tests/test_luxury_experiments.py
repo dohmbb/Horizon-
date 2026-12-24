@@ -9,7 +9,7 @@ class ExperimentTest(unittest.TestCase):
         b=Book([(round(mid-.005,6),depth)],[(round(mid+.005,6),depth)],t,0,t)
         f=dict(minute=int((t-c.start)//60),minute_event=t,prior_mid=prior,predictions={})
         core.tick(s,[(c,b,f)],{c.slug:b},t,[] if events is None else events)
-    def test_migration_and_no_live_access(self):
+    def test_migration_and_live_selection(self):
         s=core.init()
         for n in exp.NAMES:s["engines"].pop(n)
         s["engines"]["Dislocation"]["cash"]=1017.84
@@ -18,7 +18,7 @@ class ExperimentTest(unittest.TestCase):
         for k,v in old.items():self.assertEqual(v,s["engines"][k])
         for n in exp.NAMES:
             self.assertEqual(s["engines"][n]["cash"],1000)
-            self.assertNotIn(n,SELECTABLE)
+            self.assertIn(n,SELECTABLE)
         core.migrate_echo(s)
         self.assertEqual(s["engines"]["Dislocation"]["cash"],1017.84)
     def test_dip_both_sides_and_protection(self):

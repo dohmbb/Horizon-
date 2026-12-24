@@ -21,7 +21,7 @@ def fixture(name,side):
 
 class LiveParity(unittest.TestCase):
     def test_all_seven_both_sides_shared_decisions(self):
-        for name in live.SELECTABLE:
+        for name in live.SETTLEMENT_MODELS:
             for side in ("UP","DOWN"):
                 with self.subTest(model=name,side=side):
                     paper=core.new_account();account=core.new_account()

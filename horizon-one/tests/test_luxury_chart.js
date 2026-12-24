@@ -97,3 +97,8 @@ vm.runInContext(`liveControl={enabled:false,execution_available:true,selected:'C
 assert.equal(elements.liveToggle.textContent,'OFF');
 assert.match(elements.eventAudit.textContent,/4 delivered · 1 expired · 0 dropped · 2 queued/);
 console.log('Astral Edition layout, curve, ticket tone, countdown and live event diagnostics passed');
+
+// All active models with live-supported entry/exit paths are selectable.
+vm.runInContext(`for(let n of ['Dislocation','Echo Revised','Consensus Scaled','Consensus Ultra','Ultra Opportunity','Dip Buyer Plus','Ultra Balanced','Reversal','Adaptive','Ultra Spot Risk'])data.engines[n].mode='active paper';render();`,ctx);
+assert.deepEqual(new Set(elements.liveStrategy.children.map(o=>o.value)),new Set(['Dislocation','Echo Revised','Consensus Scaled','Consensus Ultra','Ultra Opportunity','Dip Buyer Plus','Ultra Balanced','Reversal','Adaptive','Ultra Spot Risk']));
+console.log('All 10 active model options passed');

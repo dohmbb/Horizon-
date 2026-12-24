@@ -6,7 +6,7 @@ from horizon.feeds import Book
 from test_live_worker import FakeVenue,SECRET,copies_for
 from horizon import luxury as core
 from test_live_intents import fixture
-from horizon.live_intents import SELECTABLE
+from horizon.live_intents import SETTLEMENT_MODELS
 
 def later(frame, delta=.15):
     markets,books,t=frame
@@ -40,7 +40,7 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(x.diagnostics()["backlog"],1)
     def test_actual_worker_preserves_signal_and_confirmation_during_snapshot(self):
         # All six minute-based strategies, two directions and real worker path.
-        for name in SELECTABLE:
+        for name in SETTLEMENT_MODELS:
             if name=="Ultra Opportunity":continue
             for side in ("UP","DOWN"):
                 with self.subTest(name=name,side=side), tempfile.TemporaryDirectory() as d:

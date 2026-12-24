@@ -878,7 +878,7 @@ def run(store):
     from . import luxury_forward
     from .live_control import Control
     from .live_worker import Runner
-    from .live_intents import paper_entries
+    from .live_intents import paper_entries,paper_exits
     def live_leader():
         db=Postgres(store.pg,initialize=False,schema="horizon_six") if store.pg else sqlite3.connect(store.path+".luxury",timeout=2,isolation_level=None)
         try:return bool(db.execute("SELECT 1 FROM "+LEASE_TABLE+" WHERE id=1 AND owner=? AND expires>"+store.db_now,(store.owner,)).fetchone())
@@ -975,7 +975,7 @@ def run(store):
                 s["runner_latency"]=timing
                 before_copy=luxury_match.before(s)
                 tick(s,markets,books,now,closed,calibration=timing,audit_history=audit_history)
-                copies=paper_entries(s,before_copy,books,now)
+                copies=paper_entries(s,before_copy,books,now)+paper_exits(closed,books,now)
                 luxury_forward.tick(s,markets,books,now,closed)
                 s["last_tick"]=now;s["feeds"]=errors;s["status"]="Receiving verified market data" if books else "Waiting for verified market data"
                 active={c.slug for c in contracts.values() if c}

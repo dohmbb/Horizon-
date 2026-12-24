@@ -180,6 +180,6 @@ class UltraSpotRiskTests(unittest.TestCase):
         r=s["engines"]["Ultra Spot Risk"]
         self.assertIs(s["engines"]["Ultra Opportunity"],o)
         self.assertEqual(r["cash"],1000.)
-        self.assertNotIn("Ultra Spot Risk",SELECTABLE)
+        self.assertIn("Ultra Spot Risk",SELECTABLE)
         self.assertLessEqual(spot_risk_budget(r,.40,240),25.)
         self.assertLess(spot_risk_budget(r,.85,240),spot_risk_budget(r,.60,240))

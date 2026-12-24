@@ -1,6 +1,6 @@
 """Authenticated US execution, separate from the paper runner. No automatic retries of POST."""
 import json,math,os,re
-from decimal import Decimal, ROUND_FLOOR
+from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING
 from concurrent.futures import ThreadPoolExecutor
 from urllib.request import Request,build_opener
 from urllib.error import HTTPError,URLError
@@ -60,10 +60,12 @@ class Venue:
         if self._pool is not None:self._pool.shutdown(wait=False,cancel_futures=True);self._pool=None
     def submit(self,intent):
         # Floor to a venue tick in side-price terms, never worse than the intended limit.
-        limit=Decimal(str(intent.limit)).quantize(Decimal(".01"),rounding=ROUND_FLOOR)
+        action=getattr(intent,"action","BUY")
+        if action not in ("BUY","SELL"):raise ValueError("Invalid order action")
+        limit=Decimal(str(intent.limit)).quantize(Decimal(".01"),rounding=ROUND_CEILING if action=="SELL" else ROUND_FLOOR)
         if not 0<limit<1:raise ValueError("Invalid order limit")
         yes=limit if intent.yes_side else 1-limit
-        return self.request("POST","/v1/orders",{"marketSlug":intent.market_slug,"intent":"ORDER_INTENT_BUY_LONG" if intent.yes_side else "ORDER_INTENT_BUY_SHORT","type":"ORDER_TYPE_LIMIT","price":{"value":str(yes),"currency":"USD"},"quantity":intent.qty,"tif":"TIME_IN_FORCE_IMMEDIATE_OR_CANCEL","synchronousExecution":True,"maxBlockTime":"2","manualOrderIndicator":"MANUAL_ORDER_INDICATOR_AUTOMATIC"})
+        return self.request("POST","/v1/orders",{"marketSlug":intent.market_slug,"intent":"ORDER_INTENT_"+action+("_LONG" if intent.yes_side else "_SHORT"),"type":"ORDER_TYPE_LIMIT","price":{"value":str(yes),"currency":"USD"},"quantity":intent.qty,"tif":"TIME_IN_FORCE_IMMEDIATE_OR_CANCEL","synchronousExecution":True,"maxBlockTime":"2","manualOrderIndicator":"MANUAL_ORDER_INDICATOR_AUTOMATIC"})
     def order(self,order_id):
         return self.request("GET","/v1/order/"+order_id)["order"]
 
@@ -76,6 +78,6 @@ def terminal(order,intent,order_id):
     if q==0:return dict(qty=0,gross=0.,fee=0.)
     p=number(order["avgPx"]);p=p if intent.yes_side else 1-p
     fee=number(order["commissionNotionalTotalCollected"])
-    if not 0<p<=intent.limit+1e-8 or fee<0:raise ValueError("Invalid fill prices")
+    if not 0<p<1 or (p<intent.limit-1e-8 if getattr(intent,"action","BUY")=="SELL" else p>intent.limit+1e-8) or fee<0:raise ValueError("Invalid fill prices")
     return dict(qty=int(q),gross=q*p,fee=fee)
 

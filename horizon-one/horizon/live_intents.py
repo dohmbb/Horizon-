@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from . import luxury as core
 from .luxury_match import decision_key
 
-SELECTABLE=("Dislocation","Echo Revised","Consensus Scaled","Consensus Ultra","Ultra Opportunity")
+SETTLEMENT_MODELS=("Dislocation","Echo Revised","Consensus Scaled","Consensus Ultra","Ultra Opportunity")
+EARLY_EXIT_MODELS=core.luxury_experiments.NAMES
+SELECTABLE=SETTLEMENT_MODELS+EARLY_EXIT_MODELS
 @dataclass(frozen=True)
 class Intent:
     strategy:str
@@ -27,6 +29,7 @@ class Intent:
     modeled_fee:float
     model_position:dict
     decision_key:str|None=None
+    action:str="BUY"
     @property
     def yes_side(self):return (self.side=="UP")==self.long_up
 
@@ -80,6 +83,34 @@ def paper_entries(state,prior,books,now):
                 decision_key(name,c["slug"],p["side"],"BUY",b.exchange_ts)))
     return tuple(out)
 
+def paper_exits(events,books,now):
+    """Capture only actual early paper closures, using their executable bid floor."""
+    out=[]
+    for key,t in events:
+        name=key.split(":",1)[0]
+        if name not in EARLY_EXIT_MODELS or t.get("reason") not in ("Executable sale > fresh spot proxy hold value","Executable sale > proxy hold value","Executable profit protection"):continue
+        c=t["contract"];b=books.get(c["slug"])
+        if not b or b.exchange_ts is None or not b.fresh(now) or now>=c["end"]:continue
+        sb=b if t["side"]=="UP" else b.opposite()
+        n,g,fee,legs=core.sweep_details(sb.bids,t["qty"],core.theta_at(now),participation=.25,side="SELL")
+        if n!=t["qty"] or not legs or abs(g-fee-t["payout"])>1e-8 or abs(fee-t["exit_fee"])>1e-8:continue
+        out.append(Intent(name,core.REVISION,"SELL:"+key,c["slug"],t["side"],c["long_up"],n,legs[-1]["price"],now,g,fee,copy.deepcopy(t),
+            decision_key(name,c["slug"],t["side"],"SELL",b.exchange_ts),"SELL"))
+    return tuple(out)
+
+def copy_sell(account,intent,cash,books,now):
+    if account.get("reconciliation_required"):return None,"Unreconciled live position"
+    p=next((p for p in account["positions"] if p["id"]==intent.model_position["id"] and p["contract"]["slug"]==intent.market_slug and p["side"]==intent.side),None)
+    if not p:return None,"No corresponding live holding to sell"
+    b=books.get(intent.market_slug)
+    if not b or not b.fresh(now) or now>=p["contract"]["end"]:return None,"Paper exit expired before live submission"
+    limit=float(Decimal(str(intent.limit)).quantize(Decimal(".01"),rounding=ROUND_CEILING))
+    if not 0<limit<1:return None,"Paper exit price cannot be matched at venue tick"
+    from dataclasses import replace
+    v=copy.deepcopy(account);v["cash"]=cash;v["pending"]=None
+    core.mark(v,books,now)
+    return Decision(intent.strategy,v,replace(intent,qty=min(p["qty"],intent.qty),limit=limit),v["peak"]),None
+
 def copy_limit(intent,now):
     """Keep the paper contract count and constrain the maximum debit to the
     paper all-in amount (one cent rounding tolerance). Never chase the price."""
@@ -96,6 +127,7 @@ def copy_limit(intent,now):
 def copy_decision(account,intent,cash,books,now):
     """Reserve the same quantity with no real-balance percentage rescaling.
     Insufficient buying power skips the whole copy rather than resizing it."""
+    if intent.action=="SELL":return copy_sell(account,intent,cash,books,now)
     if account.get("reconciliation_required") or account["positions"]:return None,"Existing or unreconciled live position"
     b=books.get(intent.market_slug)
     if not b or not b.fresh(now) or now>=intent.model_position["contract"]["end"]:return None,"Paper entry expired before live submission"
@@ -121,6 +153,16 @@ def reconcile(decision,*,qty,gross,fee,books,now):
     if i is None:raise ValueError("No IOC to reconcile")
     if type(qty) is not int or not 0<=qty<=i.qty or not all(math.isfinite(x) and x>=0 for x in (gross,fee)):
         raise ValueError("Invalid terminal execution")
+    if i.action=="SELL":
+        if (qty==0 and (gross or fee)) or (qty>0 and not (qty*i.limit-1e-8<=gross<=qty and fee<=gross)):
+            raise ValueError("Unexpected sell IOC execution")
+        v=copy.deepcopy(decision.next_account)
+        p=next((p for p in v["positions"] if p["id"]==i.model_position["id"]),None)
+        if p is None or qty>p["qty"]:raise ValueError("Sell exceeds owned position")
+        if qty:core.close(v,p,qty,gross-fee,fee,now,"Venue confirmed paper-mirrored exit",[],i.strategy)
+        v["reason"]="Venue confirmed exit" if qty==i.qty else "Paper exit partially filled; remainder held" if qty else "Paper exit unfilled; position retained"
+        v["peak"]=decision.pre_fill_peak;core.mark(v,books,now)
+        return v
     if (qty==0 and (gross or fee)) or (qty>0 and not 0<gross<=qty*i.limit+1e-8):
         raise ValueError("Unexpected IOC price or fee, reconcile manually")
     v=copy.deepcopy(decision.next_account)

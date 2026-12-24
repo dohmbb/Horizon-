@@ -5,7 +5,7 @@ Global transaction lock and failed-auth cooldown work across app replicas.
 """
 import hmac,json,os,sqlite3,time
 from .storage import Postgres
-from .live_intents import SELECTABLE
+from .live_intents import SELECTABLE,EARLY_EXIT_MODELS
 
 TABLE="luxury_live_control_v1"
 DEFAULT="Consensus Scaled"
@@ -22,7 +22,7 @@ def save_runtime(db,s):
 
 def public(s,now,configured):
     healthy=0<=now-s["heartbeat"]<=15
-    return dict(sizing_policy="paper-absolute",enabled=bool(s["enabled"] and healthy),execution_available=bool(configured and healthy and s["ready"] and not s["unresolved"]),reason=s["reason"] if healthy else "Waiting for live worker",unresolved=bool(s["unresolved"]),event_diagnostics=s.get("event_diagnostics",{}),timing=s.get("timing",{}) if healthy and configured else {})
+    return dict(selectable_models=list(SELECTABLE),sizing_policy="paper-absolute",enabled=bool(s["enabled"] and healthy),execution_available=bool(configured and healthy and s["ready"] and not s["unresolved"]),reason=s["reason"] if healthy else "Waiting for live worker",unresolved=bool(s["unresolved"]),event_diagnostics=s.get("event_diagnostics",{}),timing=s.get("timing",{}) if healthy and configured else {})
 
 
 class ControlError(Exception):
@@ -107,6 +107,8 @@ class Control:
                 db.execute("COMMIT");raise ControlError(423,"Live worker or execution interlock not ready")
             if s["unresolved"] and model!=s["selected"] and enabled is not False:
                 db.execute("COMMIT");raise ControlError(423,"Unresolved live order")
+            if enabled is not False and (enabled is True or s["enabled"]) and any(name in EARLY_EXIT_MODELS and name!=model and a["positions"] for name,a in s["accounts"].items()):
+                db.execute("COMMIT");raise ControlError(423,"Keep following the model with an open live position until it exits or settles")
             if enabled is not None or model!=s["selected"]:
                 s["epoch"]+=1;s["event_floor"]=now
             if enabled is not None:

@@ -25,7 +25,11 @@ class FakeVenue:
     def order(self,oid):
         i=self.orders[-1];q=i.qty if self.mode=="full" else i.qty//2 if self.mode=="partial" else 0
         p=i.limit
-        self.positions={i.market_slug:q*(1 if i.yes_side else -1)} if q else {}
+        signed=q*(1 if i.yes_side else -1)
+        if i.action=="SELL":
+            remaining=self.positions.get(i.market_slug,0)-signed
+            self.positions={i.market_slug:remaining} if remaining else {}
+        else:self.positions={i.market_slug:signed} if q else {}
         return {"id":oid,"marketSlug":i.market_slug,"state":"ORDER_STATE_FILLED" if q==i.qty else "ORDER_STATE_CANCELED","cumQuantity":q,"avgPx":{"value":p if i.yes_side else 1-p},"commissionNotionalTotalCollected":{"value":.01 if q else 0}}
 
 class RunnerTests(unittest.TestCase):
@@ -59,8 +63,8 @@ class RunnerTests(unittest.TestCase):
             self.assertFalse(ctrl.read()["enabled"])
             self.assertEqual(len(venue.orders),1)
     def test_each_model_both_directions(self):
-        from horizon.live_intents import SELECTABLE
-        for name in SELECTABLE:
+        from horizon.live_intents import SETTLEMENT_MODELS
+        for name in SETTLEMENT_MODELS:
             for side in ("UP","DOWN"):
                 with self.subTest(name=name,side=side):self.exercise(name,side)
     def test_partial_zero_and_ambiguous(self):
@@ -138,3 +142,56 @@ class PaperDollarCopyTests(unittest.TestCase):
             clock[0]+=.1;c.select(name,SECRET,True)
             r.step(*frame)
             self.assertFalse(v.orders)
+
+class EarlyExitCopyTests(unittest.TestCase):
+    def test_all_early_exit_models_both_sides(self):
+        from horizon.live_intents import EARLY_EXIT_MODELS,paper_exits
+        from horizon.feeds import Contract,Book
+        for name in EARLY_EXIT_MODELS:
+            for side in ("UP","DOWN"):
+                for mode in ("full","partial","zero"):
+                    with self.subTest(name=name,side=side,mode=mode),tempfile.TemporaryDirectory() as d:
+                        clock=[300.]; c=Control(d+"/db",env={"LIVE_RUNNER_PASSCODE":SECRET,"POLYMARKET_LIVE_TRADING":"1"},clock=lambda:clock[0])
+                        venue=FakeVenue();runner=Runner(c,venue,clock=lambda:clock[0]);runner.initialize()
+                        runner.step([],{},clock[0]);c.select(name,SECRET,True)
+                        contract=Contract("experimental",0,900,100.,True)
+                        paper=core.new_account();state={"engines":{name:paper}}
+                        b=Book([(.49,1000)],[(.50,1000)],clock[0],0,clock[0])
+                        if side=="DOWN":b=b.opposite()
+                        books={contract.slug:b};prior=luxury_match.before(state)
+                        fee=core.sweep_details([(.50,1000)],40,core.theta_at(clock[0]))[2]
+                        p=core.position(contract,side,40,20.,fee,clock[0],None,core.REVISION)
+                        p["execution_limit"]=.5;paper["positions"].append(p)
+                        copies=paper_entries(state,prior,books,clock[0]);self.assertEqual(len(copies),1)
+                        runner.offer([(contract,b,{})],books,clock[0],copies);runner.step([(contract,b,{})],books,clock[0])
+                        self.assertEqual(len(venue.orders),1)
+                        held=runner.transaction(lambda s,_:s["accounts"][name]["positions"][0]["qty"])
+                        self.assertEqual(held,40)
+                        with self.assertRaises(ControlError):c.select("Consensus Scaled",SECRET,True)
+                        clock[0]=330.;runner.transaction(lambda s,_:s.update(heartbeat=clock[0]))
+                        b=Book([(.60,1000)],[(.61,1000)],clock[0],0,clock[0])
+                        if side=="DOWN":b=b.opposite()
+                        books={contract.slug:b};sb=b if side=="UP" else b.opposite()
+                        qty,g,fee,_=core.sweep_details(sb.bids,40,core.theta_at(clock[0]),side="SELL")
+                        closed=[];core.close(paper,p,qty,g-fee,fee,clock[0],"Executable sale > proxy hold value",closed,name)
+                        exits=paper_exits(closed,books,clock[0]);self.assertEqual(len(exits),1);self.assertEqual(exits[0].action,"SELL")
+                        venue.mode=mode
+                        runner.offer([(contract,b,{})],books,clock[0],exits);runner.step([(contract,b,{})],books,clock[0])
+                        self.assertEqual(len(venue.orders),2);self.assertEqual(venue.orders[-1].action,"SELL");self.assertEqual(venue.orders[-1].qty,held)
+                        a=runner.transaction(lambda s,_:s["accounts"][name])
+                        remaining=0 if mode=="full" else 20 if mode=="partial" else 40
+                        self.assertEqual(sum(p["qty"] for p in a["positions"]),remaining)
+                        runner.offer([(contract,b,{})],books,clock[0],exits);runner.step([(contract,b,{})],books,clock[0])
+                        self.assertEqual(len(venue.orders),2)
+    def test_sell_wire_intents(self):
+        from horizon.live_execution import Venue
+        from types import SimpleNamespace
+        class Wire(Venue):
+            def request(self,method,path,body=None):return body
+        for yes in (True,False):
+            i=SimpleNamespace(action="SELL",limit=.601,market_slug="fake",qty=5,yes_side=yes)
+            result=Wire({}).submit(i)
+            self.assertEqual(result["intent"],"ORDER_INTENT_SELL_LONG" if yes else "ORDER_INTENT_SELL_SHORT")
+            self.assertEqual(float(result["price"]["value"]),.61 if yes else .39)
+            r={"id":"x","marketSlug":"fake","state":"ORDER_STATE_FILLED","cumQuantity":5,"avgPx":{"value":.62 if yes else .38},"commissionNotionalTotalCollected":{"value":.01}}
+            self.assertAlmostEqual(terminal(r,i,"x")["gross"],3.1)

@@ -168,8 +168,8 @@ class Runner:
                 s["selected"]=selected
             if not s["enabled"]:
                 s["reason"]="Ready · live orders OFF";return None
-            if expected:
-                s["reason"]="Existing model position awaiting official settlement";return None
+            if expected and (entry is None or entry.action!="SELL"):
+                s["reason"]="Existing live position; waiting for paper exit or official settlement";return None
             if entry is None:
                 s["reason"]="Waiting for selected paper model's next entry";return None
             if entry.strategy!=selected or entry.decision_at<s.get("event_floor",0):return None
@@ -234,8 +234,9 @@ class Runner:
                 if p["id"]==i.order_id:
                     p.update(venue_order_id=oid,actual_order_latency_ms=u.get("latency_ms"))
             s["accounts"][i.strategy]=a
-            s["last_order"]={"decision_key":i.decision_key,"venue_order_id":oid,"strategy":i.strategy,"market_slug":i.market_slug,"actual":result,"latency_ms":u.get("latency_ms"),"at":self.clock()}
+            s["last_order"]={"decision_key":i.decision_key,"venue_order_id":oid,"strategy":i.strategy,"market_slug":i.market_slug,"action":i.action,"actual":result,"latency_ms":u.get("latency_ms"),"at":self.clock()}
             s["unresolved"]=None;s["reason"]=("Venue confirmed no fill" if result["qty"]==0 else "Venue confirmed partial fill" if result["qty"]<i.qty else "Venue confirmed full fill")
+            if i.action=="SELL":s["reason"]=a["reason"]
             if a.get("reconciliation_required"):s.update(enabled=False,ready=False)
         self.transaction(finish)
 
