@@ -1,20 +1,18 @@
 """Authenticated US execution, separate from the paper runner. No automatic retries of POST."""
-import json,math,os,re,threading
+import json,math,os,re
 from decimal import Decimal, ROUND_FLOOR
 from concurrent.futures import ThreadPoolExecutor
 from urllib.request import Request,build_opener
 from urllib.error import HTTPError,URLError
-from .live_account import HOST,BALANCES,NoRedirect,auth_headers,CredentialFormatError,sdk_client
-from polymarket_us.errors import APIStatusError,APIConnectionError,APITimeoutError
+from .live_account import HOST,BALANCES,NoRedirect,auth_headers,CredentialFormatError
 
 def safe_failure(ex):
     # Never publish exception bodies, payloads, credentials or account values.
     if isinstance(ex,CredentialFormatError):return str(ex)
-    if isinstance(ex,(HTTPError,APIStatusError)):
-        code=ex.code if isinstance(ex,HTTPError) else ex.status_code
-        if code in (401,403):return f"Account API authentication or permission denied (HTTP {code})"
-        return f"Account API request failed (HTTP {code})"
-    if isinstance(ex,(URLError,TimeoutError,APIConnectionError,APITimeoutError)):return "Account API connection failed or timed out"
+    if isinstance(ex,HTTPError):
+        if ex.code in (401,403):return f"Account API authentication or permission denied (HTTP {ex.code})"
+        return f"Account API request failed (HTTP {ex.code})"
+    if isinstance(ex,(URLError,TimeoutError)):return "Account API connection failed or timed out"
     if isinstance(ex,InventoryError):return str(ex)
     return "Live account or execution check failed"
 
@@ -32,18 +30,12 @@ class Venue:
     def __init__(self,env=None,transport=None):
         self.env=os.environ if env is None else env
         self.transport=transport or build_opener(NoRedirect()).open
-        self._pool=None;self._sdk=None;self._sdk_lock=threading.Lock();self._custom_transport=transport is not None
+        self._pool=None
     def request(self,method,path,body=None):
         if method=="POST" and (path!="/v1/orders" or self.env.get("POLYMARKET_LIVE_TRADING")!="1"):
             raise ValueError("Live execution interlock disabled")
         if method!="POST" and (method!="GET" or not (path in (BALANCES,"/v1/portfolio/positions","/v1/orders/open") or re.fullmatch(r"/v1/order/[A-Za-z0-9_-]+",path))):
             raise ValueError("Unexpected endpoint")
-        if method=="GET" and not self._custom_transport:
-            # Live balance/inventory/open-order reads use the official SDK.
-            # The caller's POST interlock and single-attempt order path stay intact.
-            with self._sdk_lock:
-                if self._sdk is None:self._sdk=sdk_client(self.env)
-            return self._sdk.get(path,authenticated=True)
         headers=auth_headers(self.env.get("POLYMARKET_US_KEY_ID",""),self.env.get("POLYMARKET_US_SECRET_KEY",""),method,path)
         req=Request(HOST+path,data=json.dumps(body).encode() if body is not None else None,headers=headers,method=method)
         with self.transport(req,timeout=5) as response:return json.loads(response.read(2_000_001))
@@ -66,7 +58,6 @@ class Venue:
         return cash,positions,orders
     def close(self):
         if self._pool is not None:self._pool.shutdown(wait=False,cancel_futures=True);self._pool=None
-        if self._sdk is not None:self._sdk.close();self._sdk=None
     def submit(self,intent):
         # Floor to a venue tick in side-price terms, never worse than the intended limit.
         limit=Decimal(str(intent.limit)).quantize(Decimal(".01"),rounding=ROUND_FLOOR)
