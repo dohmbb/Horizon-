@@ -235,3 +235,59 @@ class AccountOutageTests(unittest.TestCase):
             ctrl.select("Ultra Balanced",SECRET,False)
             venue.snapshot=lambda:(1000.,{},[]);clock[0]+=2;r.step([],{},clock[0])
             self.assertFalse(ctrl.read()["enabled"]);self.assertFalse(venue.orders)
+
+class OrderConfirmationTests(unittest.TestCase):
+    def test_ack_terminal_and_delayed_order_lookup(self):
+        from urllib.error import HTTPError
+        name="Dislocation"
+        for synchronous in (True,False):
+            with self.subTest(synchronous=synchronous),tempfile.TemporaryDirectory() as d:
+                frames=list(fixture(name,"UP"));clock=[frames[0][2]]
+                ctrl=Control(d+"/db",env={"LIVE_RUNNER_PASSCODE":SECRET,"POLYMARKET_LIVE_TRADING":"1"},clock=lambda:clock[0])
+                class VenueWithConfirmation(FakeVenue):
+                    reads=0
+                    def submit(self,i):
+                        ack=super().submit(i)
+                        if synchronous:
+                            terminal_order=super().order(ack["id"])
+                            ack["executions"]=[{"order":{**terminal_order,"state":"ORDER_STATE_NEW"}},{"order":terminal_order}]
+                        return ack
+                    def order(self,oid):
+                        self.reads+=1
+                        if self.reads==1:raise HTTPError("https://example.invalid",404,"not indexed",{},None)
+                        return super().order(oid)
+                venue=VenueWithConfirmation();r=Runner(ctrl,venue,clock=lambda:clock[0]);r.initialize()
+                r.step([],{},clock[0]);ctrl.select(name,SECRET,True);paper=core.new_account()
+                for frame in frames:
+                    clock[0]=frame[2];r.transaction(lambda s,_:s.update(heartbeat=clock[0]))
+                    r.offer(*frame,copies_for(paper,name,frame));r.step(*frame)
+                self.assertEqual(len(venue.orders),1)
+                if synchronous:
+                    self.assertEqual(venue.reads,0);self.assertFalse(ctrl.read()["unresolved"])
+                else:
+                    self.assertTrue(ctrl.read()["unresolved"]);self.assertTrue(ctrl.read()["enabled"])
+                    self.assertFalse(ctrl.read()["execution_available"])
+                    clock[0]+=2;r.step([],{},clock[0])
+                    self.assertEqual(venue.reads,2);self.assertFalse(ctrl.read()["unresolved"])
+                    self.assertEqual(len(venue.orders),1)
+                self.assertEqual(ctrl.read()["last_copy"]["status"],"Venue confirmed full fill")
+                clock[0]+=1;r.step([],{},clock[0]);self.assertEqual(ctrl.read()["live_position_state"],"open")
+    def test_fresh_paper_event_after_transient_read_failure(self):
+        from urllib.error import HTTPError
+        name="Dislocation";frames=list(fixture(name,"UP"));clock=[frames[0][2]]
+        with tempfile.TemporaryDirectory() as d:
+            ctrl=Control(d+"/db",env={"LIVE_RUNNER_PASSCODE":SECRET,"POLYMARKET_LIVE_TRADING":"1"},clock=lambda:clock[0])
+            class TemporaryVenue(FakeVenue):
+                fail=False
+                def snapshot(self):
+                    if self.fail:raise HTTPError("https://example.invalid",429,"test",{},None)
+                    return super().snapshot()
+            v=TemporaryVenue();r=Runner(ctrl,v,clock=lambda:clock[0]);r.initialize();r.step([],{},clock[0]);ctrl.select(name,SECRET,True)
+            paper=core.new_account()
+            first,second=frames
+            r.offer(*first,copies_for(paper,name,first));r.step(*first)
+            clock[0]=second[2];r.transaction(lambda s,_:s.update(heartbeat=clock[0]))
+            r.offer(*second,copies_for(paper,name,second));v.fail=True;r.step(*second)
+            self.assertEqual(len(v.orders),0)
+            clock[0]+=2;v.fail=False;r.step(*second)
+            self.assertEqual(len(v.orders),1);self.assertTrue(ctrl.read()["enabled"])

@@ -6,7 +6,7 @@ from urllib.error import HTTPError,URLError
 from dataclasses import asdict
 from . import luxury as core
 from .live_control import Control,TABLE,runtime,save_runtime
-from .live_execution import Venue,terminal,safe_failure
+from .live_execution import Venue,terminal,safe_failure,synchronous_terminal
 from .live_intents import Decision,Intent,copy_decision,reconcile
 from .live_events import DecisionInbox
 
@@ -15,7 +15,7 @@ class Runner:
         self.control=control;self.venue=venue or Venue(control.env);self.clock=clock;self.leader=leader
         self.boot=uuid.uuid4().hex;self.stop=threading.Event();self.wake=threading.Event()
         self.inbox=DecisionInbox();self.mail=None;self.thread=None;self.last_poll=0;self._db=None
-        self.snapshot_retry_at=0.;self.snapshot_failures=0
+        self.snapshot_retry_at=0.;self.snapshot_failures=0;self.order_retry_at=0.;self.order_failures=0
     def _worker_db(self):
         # Only the background worker owns/reuses this connection; direct test
         # calls and external control requests use their own separate sessions.
@@ -87,7 +87,11 @@ class Runner:
                         enabled=control["enabled"];last_check=tick
                     # A spot tick is not an account poll. Three fresh authenticated GETs
                     # per snapshot need a bounded cadence when armed.
-                    if self.clock()-self.last_poll<(1.0 if enabled else 3.0):continue
+                    # Poll idle inventory at a low rate; wake quickly for a fresh
+                    # selected paper order instead of reading the API at every tick.
+                    pending=enabled and self.inbox.has_copy(self.clock(),control["changed"],control["selected"])
+                    interval=.5 if pending else 1. if control["unresolved"] else 4.
+                    if self.clock()-self.last_poll<interval:continue
                     self.last_poll=self.clock()
                     self.step(*(self.mail or ([],{},self.clock())))
                 except Exception as ex:
@@ -117,7 +121,8 @@ class Runner:
         old=self.transaction(inspect)
         if old is None:return
         if old["unresolved"]:
-            self.recover(old["unresolved"],books);return
+            if self.clock()>=self.order_retry_at:self.recover(old["unresolved"],books)
+            return
         if self.clock()<self.snapshot_retry_at:return
         snapshot_started=time.perf_counter()
         try:cash,positions,orders=self.venue.snapshot()
@@ -189,9 +194,12 @@ class Runner:
                 return None
             s["ready"]=True
             if s.pop("snapshot_paused",False):
-                s["event_floor"]=self.clock()
-                s["reason"]="Account verified again · waiting for fresh paper decision" if s["enabled"] else "Ready · live orders OFF"
-                return None
+                # The fresh, selected queued event already passed the original
+                # activation and quote-age gates. Do not discard it merely
+                # because the previous account check was rate-limited.
+                if entry is None:
+                    s["reason"]="Account verified again · waiting for fresh paper decision" if s["enabled"] else "Ready · live orders OFF"
+                    return None
             if s["selected"]!=selected:
                 for a in s["accounts"].values():a["pending"]=None
                 s["selected"]=selected
@@ -214,10 +222,10 @@ class Runner:
             d,reason=copy_decision(a,entry,cash,books,self.clock())
             s["timing"]["model_ms"]=round((time.perf_counter()-plan_started)*1000,2)
             if d is None:
-                s["reason"]=reason;return None
+                s["reason"]=reason;s["last_copy"]={"at":self.clock(),"strategy":selected,"action":entry.action,"status":"Skipped: "+reason};return None
             i=d.intent
             u={"token":uuid.uuid4().hex,"epoch":s["epoch"],"decision":asdict(d),"venue_id":None,"reserved_at":self.clock()}
-            s["unresolved"]=u;s["reason"]="Live IOC reserved";return u
+            s["unresolved"]=u;s["reason"]="Live IOC reserved";s["last_copy"]={"at":self.clock(),"strategy":selected,"action":i.action,"status":"Reserved"};return u
         u=self.transaction(decide)
         if u:self.send(u,books)
     def send(self,u,books):
@@ -237,9 +245,16 @@ class Runner:
                 s["unresolved"]["latency_ms"]=max(0,1000*(self.clock()-start))
                 s.setdefault("timing",{})["submit_ack_ms"]=s["unresolved"]["latency_ms"]
                 s["reason"]="Venue acknowledged IOC; checking executions"
+                s["last_copy"]={"at":self.clock(),"strategy":i.strategy,"action":i.action,"status":"Acknowledged; confirming fill"}
+                try:
+                    result=synchronous_terminal(r,i,oid)
+                    if result is not None:s["unresolved"]["terminal_result"]=result
+                except (ValueError,KeyError,TypeError):
+                    # Preserve acknowledged ID even if response needs GET verification.
+                    pass
                 return True
             except Exception:
-                s.update(enabled=False,ready=False,reason="Order submission uncertain; reconcile with venue before trading")
+                s.update(enabled=False,ready=False,reason="Order submission uncertain; reconcile with venue before trading",last_copy={"at":self.clock(),"strategy":i.strategy,"action":i.action,"status":"Uncertain submission; do not resubmit"})
                 return False
         if self.transaction(submit):
             # GET only. Persisted ack survives crash between submission and reconciliation.
@@ -251,12 +266,26 @@ class Runner:
         if not oid:
             self.transaction(lambda s,_:s.update(enabled=False,ready=False,reason="Uncertain order without venue ID; manual reconciliation required") if s["boot"]==self.boot else None)
             return
-        result=terminal(self.venue.order(oid),i,oid)
+        result=u.get("terminal_result")
+        if result is None:
+            try:result=terminal(self.venue.order(oid),i,oid)
+            except (HTTPError,URLError,TimeoutError) as ex:
+                transient=(ex.code in (404,408,429) or 500<=ex.code<600) if isinstance(ex,HTTPError) else True
+                reason=safe_failure(ex)
+                print("Live order confirmation check failed:",reason,flush=True)
+                self.order_failures+=1;self.order_retry_at=self.clock()+min(8,2**min(self.order_failures-1,3))
+                def wait_for_confirmation(s,_):
+                    if s["boot"]!=self.boot or not s["unresolved"] or s["unresolved"]["token"]!=u["token"]:return
+                    s.update(ready=False,heartbeat=self.clock(),reason="Order acknowledged; confirmation pending ("+reason+")",
+                             last_copy={"at":self.clock(),"strategy":i.strategy,"action":i.action,"status":"Acknowledged; confirmation pending"})
+                    if not transient:s["enabled"]=False
+                self.transaction(wait_for_confirmation);return
+        if result is not None:self.order_failures=0;self.order_retry_at=0.
         def finish(s,_):
             if s["boot"]!=self.boot or not s["unresolved"] or s["unresolved"]["token"]!=u["token"]:return
             s["heartbeat"]=self.clock()
             if result is None:
-                s.update(enabled=False,ready=False,reason="Waiting for terminal venue confirmation; live orders paused");return
+                s.update(ready=False,reason="Waiting for terminal venue confirmation; live orders paused");return
             decision=Decision(**{**u["decision"],"intent":i})
             a=reconcile(decision,**result,books=books,now=self.clock())
             for p in a["positions"]:
@@ -264,8 +293,10 @@ class Runner:
                     p.update(venue_order_id=oid,actual_order_latency_ms=u.get("latency_ms"))
             s["accounts"][i.strategy]=a
             s["last_order"]={"decision_key":i.decision_key,"venue_order_id":oid,"strategy":i.strategy,"market_slug":i.market_slug,"action":i.action,"actual":result,"latency_ms":u.get("latency_ms"),"at":self.clock()}
-            s["unresolved"]=None;s["reason"]=("Venue confirmed no fill" if result["qty"]==0 else "Venue confirmed partial fill" if result["qty"]<i.qty else "Venue confirmed full fill")
+            s["unresolved"]=None;s["ready"]=False;s["reason"]=("Venue confirmed no fill" if result["qty"]==0 else "Venue confirmed partial fill" if result["qty"]<i.qty else "Venue confirmed full fill")
             if i.action=="SELL":s["reason"]=a["reason"]
+            s["last_copy"]={"at":self.clock(),"strategy":i.strategy,"action":i.action,"status":s["reason"]}
+            print("Live copy outcome:",i.strategy,i.action,s["reason"],flush=True)
             if a.get("reconciliation_required"):s.update(enabled=False,ready=False)
         self.transaction(finish)
 

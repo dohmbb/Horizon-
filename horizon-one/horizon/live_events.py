@@ -71,6 +71,12 @@ class DecisionInbox:
                 return self.latest
             return None
 
+    def has_copy(self,now,floor,strategy):
+        with self.lock:
+            return any(entry.strategy==strategy and at>=floor and entry.decision_at>=floor and
+                       entry.market_slug in books and books[entry.market_slug].fresh(now) and now<entry.model_position["contract"]["end"]
+                       for (_,books,at),entry in self.copy_queue)
+
     def take_copy(self,now,floor,strategy):
         with self.lock:
             while self.copy_queue:

@@ -81,3 +81,20 @@ def terminal(order,intent,order_id):
     if not 0<p<1 or (p<intent.limit-1e-8 if getattr(intent,"action","BUY")=="SELL" else p>intent.limit+1e-8) or fee<0:raise ValueError("Invalid fill prices")
     return dict(qty=int(q),gross=q*p,fee=fee)
 
+
+
+def synchronous_terminal(response,intent,order_id):
+    """Use the exchange's terminal cumulative order report in the synchronous
+    create response when present. Never infer a fill from an acknowledgement."""
+    executions=response.get("executions")
+    if not isinstance(executions,list):return None
+    results=[]
+    for event in executions:
+        if not isinstance(event,dict):continue
+        order=event.get("order")
+        if not isinstance(order,dict) or order.get("id")!=order_id or order.get("marketSlug")!=intent.market_slug:continue
+        result=terminal(order,intent,order_id)
+        if result is not None:results.append(result)
+    if not results:return None
+    if any(r!=results[0] for r in results):raise ValueError("Conflicting terminal execution reports")
+    return results[0]

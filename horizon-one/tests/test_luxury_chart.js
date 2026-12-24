@@ -107,3 +107,5 @@ assert.equal(elements.liveState.textContent,'ON · PAUSED (no orders)');
 assert.equal(elements.liveToggle.disabled,false);
 vm.runInContext(`applyLiveControl({selected:'Ultra Balanced',enabled:false,execution_available:true,reason:'Ready · live orders OFF',last_disarm:{reason:'Account API authentication or permission denied (HTTP 401)'}});`,ctx);
 assert.match(elements.liveRunnerNote.textContent,/Last automatic shutdown:.*401/);
+vm.runInContext(`applyLiveControl({selected:'Ultra Balanced',enabled:true,execution_available:true,reason:'Waiting',live_position_state:'none',last_copy:{strategy:'Ultra Balanced',action:'BUY',status:'Venue confirmed no fill'}});`,ctx);
+assert.match(elements.liveCopyStatus.textContent,/Live holding: none.*Ultra Balanced BUY.*no fill/);
