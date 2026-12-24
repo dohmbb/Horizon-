@@ -52,6 +52,11 @@ console.log('Selected-model P&L, chart path, color and accessible label passed')
 
 vm.runInContext(`data.worker_role='standby';data.last_tick=Date.now()/1000;data.markets={};render();`,ctx);
 assert.equal(elements.status.textContent,'Ledger active · awaiting market data');
+vm.runInContext(`data.feeds={'15m Polymarket US':'Market stream InvalidStatus (HTTP 401); REST recovery: HTTP cache age exceeds 2s'};render();`,ctx);
+assert.equal(elements.status.textContent,'Market authentication failed · check US keys');
+vm.runInContext(`data.markets={900:{event:Date.now()/1000,source:'rest'}};render();`,ctx);
+assert.equal(elements.status.textContent,'REST fallback · stream authentication failed');
+vm.runInContext(`data.feeds={};render();`,ctx);
 vm.runInContext(`data.markets={900:{event:Date.now()/1000}};render();`,ctx);
 assert.equal(elements.status.textContent,'Live paper feed');
 vm.runInContext(`data.last_tick=Date.now()/1000-30;render();`,ctx);

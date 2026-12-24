@@ -5,17 +5,17 @@ from horizon.feeds import Contract,Book
 from horizon.stream import MarketStream,subscribe_message,safe_socket_error,parse_message,reconnect_needed,auth_headers,MarketCredentialsUnavailable
 
 class RecoveryTests(unittest.TestCase):
-    def test_separate_market_credentials_and_safe_diagnostics(self):
-        from horizon.live_account import probe
+    def test_shared_us_credentials_and_safe_diagnostics(self):
+        from horizon.live_account import headers as account_headers, BALANCES
         key=base64.b64encode(bytes(range(32))).decode()
-        env={"POLYMARKET_MARKET_KEY_ID":"test-key","POLYMARKET_MARKET_SECRET_KEY":key}
-        headers=auth_headers(env)
-        self.assertEqual(headers["X-PM-Access-Key"],"test-key")
-        self.assertEqual(probe(env)["state"],"not_configured")
-        old={"POLYMARKET_US_KEY_ID":"legacy-key","POLYMARKET_US_SECRET_KEY":key}
-        self.assertEqual(auth_headers(old)["X-PM-Access-Key"],"legacy-key")
-        for invalid in ({}, {**old,"POLYMARKET_MARKET_KEY_ID":"partial"},
-                        {**env,"POLYMARKET_MARKET_SECRET_KEY":"sensitive-bad-value"}):
+        env={"POLYMARKET_US_KEY_ID":"shared-key","POLYMARKET_US_SECRET_KEY":key}
+        old={"POLYMARKET_MARKET_KEY_ID":"retired-key","POLYMARKET_MARKET_SECRET_KEY":"invalid"}
+        for config in (env,{**env,**old},{**env,"POLYMARKET_MARKET_KEY_ID":"partial"}):
+            headers=auth_headers(config)
+            self.assertEqual(headers["X-PM-Access-Key"],"shared-key")
+            self.assertEqual(headers["X-PM-Access-Key"],account_headers(config["POLYMARKET_US_KEY_ID"],config["POLYMARKET_US_SECRET_KEY"],"GET",BALANCES)["X-PM-Access-Key"])
+            self.assertIn("X-PM-Signature",headers)
+        for invalid in ({},old,{**env,"POLYMARKET_US_SECRET_KEY":"sensitive-bad-value"}):
             with self.assertRaises(MarketCredentialsUnavailable) as ctx:auth_headers(invalid)
             self.assertNotIn("sensitive-bad-value",str(ctx.exception))
 

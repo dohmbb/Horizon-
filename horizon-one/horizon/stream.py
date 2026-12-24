@@ -14,11 +14,9 @@ class MarketCredentialsUnavailable(ValueError):
 
 def auth_headers(env=None):
     env=os.environ if env is None else env
-    # Dedicated market-data credentials never configure the account or order runner.
-    # Accept the existing configuration on older installations, but never mix pairs.
-    dedicated=any(name in env for name in ("POLYMARKET_MARKET_KEY_ID","POLYMARKET_MARKET_SECRET_KEY"))
-    prefix="POLYMARKET_MARKET" if dedicated else "POLYMARKET_US"
-    key=env.get(prefix+"_KEY_ID","");secret=env.get(prefix+"_SECRET_KEY","")
+    # Use the same US account key pair for the read-only market stream.
+    # Ignore old market-only variables so they cannot override a rotated pair.
+    key=env.get("POLYMARKET_US_KEY_ID","");secret=env.get("POLYMARKET_US_SECRET_KEY","")
     if not key.strip() or not secret.strip():raise MarketCredentialsUnavailable("Market WebSocket credentials not configured")
     try:
         return {k:v for k,v in sign_headers(key,secret,"GET",PATH).items() if k.startswith("X-PM-")}
