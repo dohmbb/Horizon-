@@ -538,7 +538,7 @@ def ultra_execution_budget(v,limit,now,policy):
     if v.get("equity",cash)<=peak*(1-ULTRA_RECOVERY_DD):fraction=min(fraction,.01)
     return min(cash*fraction,cash*.10,max(0.,cash-peak*(1-ULTRA_STOP_DD)))
 
-def quote_buy(book,budget,limit,now,quantity_cap=500,*,participation=.25):
+def quote_buy(book,budget,limit,now,quantity_cap=500,*,participation=.25,min_cost=MIN_COST,worst_case_budget=False):
     """Integer executable-depth fill with fees, at original limit or better."""
     q=int(budget/max(.01,limit))
     # Requests above executable depth all sweep to the identical smaller quantity.
@@ -553,7 +553,13 @@ def quote_buy(book,budget,limit,now,quantity_cap=500,*,participation=.25):
     theta=theta_at(now)
     for k in range(q,0,-1):
         n,g,fee,_=sweep_details(book.asks,k,theta,participation=participation,limit=limit,side="BUY")
-        if n and MIN_COST<=g+fee<=budget+1e-9:return n,g,fee
+        if worst_case_budget:
+            # Same fee-rounded maximum debit used by the venue-facing order.
+            from decimal import Decimal,ROUND_CEILING
+            px=Decimal(str(limit));q=Decimal(k)
+            worst=float(q*px+(q*Decimal(str(theta))*px*(1-px)).quantize(Decimal(".01"),rounding=ROUND_CEILING))
+            if worst>budget+1e-9:continue
+        if n and min_cost<=g+fee<=budget+1e-9:return n,g,fee
     return 0,0.,0.
 
 def ultra_opportunity_tick(v,markets,now,*,budget_fn=None):
@@ -597,7 +603,7 @@ def ultra_opportunity_tick(v,markets,now,*,budget_fn=None):
                 probability=q.get("proxy_probability")
                 if n and probability is not None and probability-(g+fee)/n>=required:
                     p=position(c,l["side"],n,g,fee,now,None,REVISION+":opportunity")
-                    p["confirmation_delay"]=delay;p["signal_at"]=intent["at"];p["order_ready_at"]=now;p["paper_fill_at"]=now;p["artificial_delay_ms"]=0;p["actual_order_latency_ms"]=None;p["research_probability_proxy"]=probability;p["research_edge_proxy"]=probability-(g+fee)/n
+                    p["confirmation_delay"]=delay;p["signal_at"]=intent["at"];p["order_ready_at"]=now;p["paper_fill_at"]=now;p["artificial_delay_ms"]=0;p["actual_order_latency_ms"]=None;p["research_probability_proxy"]=probability;p["research_edge_proxy"]=probability-(g+fee)/n;p["research_edge_floor"]=required
                     p["spot_venues"]=d["spot_venues"];p["spot_receipt_venues"]=d.get("receipt_venues",0)
                     v["cash"]-=p["cost"];v["fees"]+=fee;v["positions"].append(p);v["last_entry"][c.slug]=now
                     v["reason"]="Confirmed supplemental opportunity; official settlement";return
@@ -634,7 +640,7 @@ def ultra_opportunity_tick(v,markets,now,*,budget_fn=None):
             p.update(confirmation_delay=0,execution_limit=limit,signal_at=now,order_ready_at=now,
                      paper_fill_at=now,artificial_delay_ms=0,actual_order_latency_ms=None,
                      execution_model="current-book IOC proxy",research_probability_proxy=prob,
-                     research_edge_proxy=prob-(g+fee)/n,spot_venues=d["spot_venues"],
+                     research_edge_proxy=prob-(g+fee)/n,research_edge_floor=required,spot_venues=d["spot_venues"],
                      spot_receipt_venues=d.get("receipt_venues",0))
             v["cash"]-=p["cost"];v["fees"]+=fee;v["positions"].append(p);v["last_entry"][c.slug]=now
             v["reason"]="Supplemental IOC paper fill; real execution unverified";return

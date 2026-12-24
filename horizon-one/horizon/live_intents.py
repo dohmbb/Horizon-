@@ -1,6 +1,6 @@
 """Shared-strategy live preparation, no network/order submission.
 
-Capture immutable newly accepted paper entries for absolute-dollar live copies.
+Capture immutable selected-model entry and exit decisions; size live orders with the model risk formula.
 Keep the independent planning helper for offline parity tests. Never persist a
 modeled position as a real fill: only confirmed venue executions enter the real
 ledger.
@@ -109,37 +109,65 @@ def copy_sell(account,intent,cash,books,now):
     from dataclasses import replace
     v=copy.deepcopy(account);v["cash"]=cash;v["pending"]=None
     core.mark(v,books,now)
-    return Decision(intent.strategy,v,replace(intent,qty=min(p["qty"],intent.qty),limit=limit),v["peak"]),None
+    return Decision(intent.strategy,v,replace(intent,qty=p["qty"],limit=limit),v["peak"]),None
 
-def copy_limit(intent,now):
-    """Keep the paper contract count and constrain the maximum debit to the
-    paper all-in amount (one cent rounding tolerance). Never chase the price."""
-    q=Decimal(intent.qty);theta=Decimal(str(core.theta_at(now)))
-    target=Decimal(str(round(intent.modeled_gross+intent.modeled_fee,2)))+Decimal(".01")
-    ceiling=int((Decimal(str(intent.limit))*100).to_integral_value(rounding=ROUND_FLOOR))
-    for cents in range(min(99,ceiling),0,-1):
-        price=Decimal(cents)/100
-        fee=(q*theta*price*(1-price)).quantize(Decimal(".01"),rounding=ROUND_CEILING)
-        worst=q*price+fee
-        if worst<=target:return float(price),float(worst)
-    return None,None
+def maximum_debit(qty,limit,now):
+    """Worst all-in debit at the approved price limit, including rounded fees."""
+    q=Decimal(qty);price=Decimal(str(limit));theta=Decimal(str(core.theta_at(now)))
+    fee=(q*theta*price*(1-price)).quantize(Decimal(".01"),rounding=ROUND_CEILING)
+    return float(q*price+fee)
+
+def live_budget(name,v,limit,now,position):
+    exp=core.luxury_experiments
+    if name in exp.NAMES and name!=exp.SPOT_RISK:
+        if v["equity"]<=v["peak"]*(1-exp.STOP_DD):return 0.
+        return exp.budget(v,limit,now)
+    if not core.risk_allowed(name,v):return 0.
+    if name==exp.SPOT_RISK:return exp.spot_risk_budget(v,limit,now)
+    if name=="Consensus Ultra":return core.ultra_execution_budget(v,limit,now,position.get("execution_policy",core.ULTRA_EXECUTION_POLICY))
+    return core.entry_budget(name,v,limit)
 
 def copy_decision(account,intent,cash,books,now):
-    """Reserve the same quantity with no real-balance percentage rescaling.
-    Insufficient buying power skips the whole copy rather than resizing it."""
+    """Mirror the selected strategy decision, not its simulated dollar debit.
+    Use identical model risk budgets, actual buying power and tradable depth.
+    The paper minimum already screened the signal; a smaller live bankroll may
+    place fewer whole contracts, but never breach the model's exposure cap."""
     if intent.action=="SELL":return copy_sell(account,intent,cash,books,now)
     if account.get("reconciliation_required") or account["positions"]:return None,"Existing or unreconciled live position"
     b=books.get(intent.market_slug)
     if not b or not b.fresh(now) or now>=intent.model_position["contract"]["end"]:return None,"Paper entry expired before live submission"
-    limit,max_cost=copy_limit(intent,now)
-    if limit is None:return None,"Paper amount cannot be matched at venue price tick"
-    if not math.isfinite(cash) or cash+1e-9<max_cost:return None,"Insufficient live buying power to copy paper amount"
+    if not math.isfinite(cash) or cash<=0:return None,"Insufficient live buying power"
     from dataclasses import replace
-    i=replace(intent,limit=limit)
     v=copy.deepcopy(account);v["cash"]=cash;v["pending"]=None
+    if not v.get("live_initialized"):v.update(peak=cash,live_initialized=True)
     core.mark(v,books,now);peak=v["peak"]
-    p=copy.deepcopy(i.model_position)
-    v["positions"].append(p);v["cash"]-=i.modeled_gross+i.modeled_fee;v["fees"]+=i.modeled_fee
+    budget=min(cash,live_budget(intent.strategy,v,intent.limit,now,intent.model_position))
+    if budget<=0:return None,"Live model risk budget exhausted"
+    limit=float(Decimal(str(intent.limit)).quantize(Decimal(".01"),rounding=ROUND_FLOOR))
+    if not 0<limit<1:return None,"Signal has no valid venue price tick"
+    # Keep the same model-specific fee-adjusted edge threshold at the limit.
+    probability=intent.model_position.get("research_probability_proxy")
+    edge_floor=intent.model_position.get("research_edge_floor")
+    if edge_floor is None and intent.strategy in ("Reversal","Adaptive"):edge_floor=.015
+    if edge_floor is not None:
+        if not isinstance(probability,(int,float)) or not math.isfinite(probability):return None,"Model probability unavailable"
+        while limit>0 and limit+core.theta_at(now)*limit*(1-limit)>probability-edge_floor+1e-9:
+            limit=float(Decimal(str(limit))-Decimal(".01"))
+        if limit<=0:return None,"Current price exceeds model edge limit"
+    sb=b if intent.side=="UP" else b.opposite()
+    if not sb.asks:return None,"No executable ask in current book"
+    if sb.asks[0][0]>limit+1e-9:return None,"Current ask above original model limit"
+    depth_fraction=intent.model_position.get("displayed_depth_fraction",.25)
+    cap=None if intent.strategy in ("Consensus Ultra","Ultra Opportunity",core.luxury_experiments.SPOT_RISK) else 500
+    # Same integer/fee/depth sweep as paper, with the real risk budget.
+    n,g,fee=core.quote_buy(sb,budget,limit,now,quantity_cap=cap,participation=depth_fraction,min_cost=0.,worst_case_budget=True)
+    if not n:return None,"Live risk budget or displayed depth below one executable contract"
+    if edge_floor is not None and probability-(g+fee)/n<edge_floor-1e-9:return None,"Live fill fails fee-adjusted model edge"
+    p=copy.deepcopy(intent.model_position);p.update(qty=n,price=g/n,cost=g+fee,fee=fee,execution_limit=limit,
+        execution_model="live risk-sized proposal")
+    for k in ("cashout","last_mark","last_mark_at"):p.pop(k,None)
+    i=replace(intent,qty=n,limit=limit,modeled_gross=g,modeled_fee=fee,model_position=p)
+    v["positions"].append(p);v["cash"]-=g+fee;v["fees"]+=fee
     v["last_entry"][i.market_slug]=now
     return Decision(i.strategy,v,i,peak),None
 

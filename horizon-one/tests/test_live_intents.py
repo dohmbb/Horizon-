@@ -11,7 +11,7 @@ def fixture(name,side):
     c=Contract(name,start,end,100.,True)
     if side=="DOWN":mid,prior=1-mid,1-prior
     for i in range(2):
-        t=start+60*(minute+i);b=Book([(round(mid-.005,6),1000)],[(round(mid+.005,6),1000)],t,0,t)
+        t=start+60*(minute+i);b=Book([(round(mid-.01,6),1000)],[(round(mid+.01,6),1000)],t,0,t)
         f=dict(minute=minute+i,minute_event=t,prior_mid=prior,predictions={})
         if name=="Ultra Opportunity":
             f["ultra_opportunity"]=dict(event=t,fresh_venues=2,spot_venues=2,receipt_venues=0,
@@ -73,19 +73,25 @@ class LiveParity(unittest.TestCase):
         with self.assertRaises(ValueError):live.switch_preference(state,"Echo Original")
 
 
-class AbsoluteCopySizing(unittest.TestCase):
-    def test_one_dollar_and_twenty_dollar_paper_orders_not_scaled(self):
-        from horizon.live_intents import Intent,copy_decision,copy_limit
+class ModelRiskSizing(unittest.TestCase):
+    def test_balance_sizing_and_price_limit(self):
+        from horizon.live_intents import Intent,copy_decision,maximum_debit,live_budget
         c=Contract("copy",0,900,100.,True);now=300
         b=Book([(.49,1000)],[(.50,1000)],now,0,now)
-        for qty in (2,40):
-            gross=qty*.5;fee=core.sweep_details(b.asks,qty,core.theta_at(now),participation=1.)[2]
-            p=core.position(c,"UP",qty,gross,fee,now,None,core.REVISION)
-            i=Intent("Ultra Opportunity",core.REVISION,p["id"],c.slug,"UP",True,qty,.50,now,gross,fee,p)
-            for cash in (25.,100.,10000.):
-                d,err=copy_decision(core.new_account(),i,cash,{c.slug:b},now)
-                self.assertIsNone(err);self.assertEqual(d.intent.qty,qty)
-                self.assertAlmostEqual(d.intent.modeled_gross+d.intent.modeled_fee,gross+fee)
-                self.assertLessEqual(copy_limit(d.intent,now)[1],gross+fee+.0100001)
-            d,err=copy_decision(core.new_account(),i,.25,{c.slug:b},now)
-            self.assertIsNone(d);self.assertIn("Insufficient",err)
+        p=core.position(c,"UP",2,1.,.01,now,None,core.REVISION)
+        i=Intent("Ultra Opportunity",core.REVISION,p["id"],c.slug,"UP",True,2,.55,now,1.,.01,p)
+        quantities=[]
+        for cash in (25.,100.,10000.):
+            account=core.new_account();account.update(cash=cash,equity=cash,peak=cash)
+            d,err=copy_decision(account,i,cash,{c.slug:b},now)
+            self.assertIsNone(err);quantities.append(d.intent.qty)
+            self.assertLessEqual(maximum_debit(d.intent.qty,d.intent.limit,now),live_budget(i.strategy,account,i.limit,now,p)+1e-8)
+        self.assertEqual(quantities,sorted(set(quantities)))
+        newer=Book([(.53,1000)],[(.54,1000)],now,0,now)
+        d,err=copy_decision(core.new_account(),i,100.,{c.slug:newer},now)
+        self.assertIsNone(err);self.assertAlmostEqual(d.intent.modeled_gross/d.intent.qty,.54)
+        too_high=Book([(.55,1000)],[(.56,1000)],now,0,now)
+        d,err=copy_decision(core.new_account(),i,100.,{c.slug:too_high},now)
+        self.assertIsNone(d);self.assertIn("above",err)
+        d,err=copy_decision(core.new_account(),i,.25,{c.slug:b},now)
+        self.assertIsNone(d)

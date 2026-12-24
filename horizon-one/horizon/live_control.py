@@ -28,7 +28,7 @@ def public(s,now,configured):
     if last_copy is None and s.get("last_order"):
         o=s["last_order"];last_copy={"at":o.get("at"),"strategy":o.get("strategy"),"action":o.get("action","BUY"),
             "status":"Venue confirmed execution" if o.get("actual",{}).get("qty",0)>0 else "Venue confirmed no fill"}
-    return dict(selectable_models=list(SELECTABLE),sizing_policy="paper-absolute",enabled=bool(s["enabled"] and healthy),execution_available=bool(configured and healthy and s["ready"] and not s["unresolved"]),reason=s["reason"] if healthy else "Waiting for live worker",last_disarm=s.get("last_disarm"),last_account_fault=s.get("last_account_fault"),last_copy=last_copy,live_position_state=("unverified" if s["unresolved"] or not healthy or not s["ready"] else "open" if any(a["positions"] for a in s["accounts"].values()) else "none"),unresolved=bool(s["unresolved"]),event_diagnostics=s.get("event_diagnostics",{}),timing=s.get("timing",{}) if healthy and configured else {})
+    return dict(selectable_models=list(SELECTABLE),sizing_policy="model-risk-live-balance",enabled=bool(s["enabled"] and healthy),execution_available=bool(configured and healthy and s["ready"] and not s["unresolved"]),reason=s["reason"] if healthy else "Waiting for live worker",last_disarm=s.get("last_disarm"),last_account_fault=s.get("last_account_fault"),last_copy=last_copy,live_position_state=("unverified" if s["unresolved"] or not healthy or not s["ready"] else "open" if any(a["positions"] for a in s["accounts"].values()) else "none"),unresolved=bool(s["unresolved"]),event_diagnostics=s.get("event_diagnostics",{}),timing=s.get("timing",{}) if healthy and configured else {})
 
 
 class ControlError(Exception):

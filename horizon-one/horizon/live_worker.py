@@ -155,6 +155,13 @@ class Runner:
         entry=None
         if copied:
             (markets,books,_feed_time),entry=copied
+            # Signal identity and original price ceiling stay immutable; sizing
+            # uses the newest genuine observation available after the account check.
+            if self.mail:
+                recent=self.mail[1].get(entry.market_slug)
+                original=books.get(entry.market_slug)
+                if recent and recent.fresh(now) and original and recent.exchange_ts is not None and original.exchange_ts is not None and recent.exchange_ts>=original.exchange_ts:
+                    books={**books,entry.market_slug:recent}
         event_stats=self.inbox.diagnostics()
         # Settlement must be both official and absent from venue inventory.
         resolved={}
@@ -234,7 +241,7 @@ class Runner:
             if s["boot"]!=self.boot or not s["unresolved"] or s["unresolved"]["token"]!=u["token"]:return False
             b=books.get(i.market_slug);now=self.clock()
             if (self.stop.is_set() or not self.leader() or not s["enabled"] or not s["ready"] or s["epoch"]!=u["epoch"] or selected!=i.strategy or not self.control.configured() or not b or not b.fresh(now) or now>=i.model_position["contract"]["end"]):
-                s["unresolved"]=None;s["reason"]="Order canceled before submission";return False
+                s["unresolved"]=None;s["reason"]="Order canceled before submission";s["last_copy"]={"at":now,"strategy":i.strategy,"action":i.action,"status":s["reason"]};return False
             # The reservation already committed. A lost response must leave it
             # unresolved across all replicas/restarts, never trigger another POST.
             try:

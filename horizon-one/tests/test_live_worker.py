@@ -45,10 +45,12 @@ class RunnerTests(unittest.TestCase):
             paper=core.new_account()
             for sample in samples:
                 clock[0]=sample[2];r.transaction(lambda s,_:s.update(heartbeat=clock[0]))
-                r.offer(*sample,copies_for(paper,name,sample));r.step(*sample)
+                copies=copies_for(paper,name,sample)
+                if copies:original=copies[0]
+                r.offer(*sample,copies);r.step(*sample)
             self.assertEqual(len(venue.orders),1)
-            i=venue.orders[0];self.assertEqual(i.side,side);self.assertEqual(i.strategy,name);self.assertEqual(i.qty,paper["positions"][0]["qty"])
-            self.assertAlmostEqual(i.modeled_gross+i.modeled_fee,paper["positions"][0]["cost"])
+            i=venue.orders[0];self.assertEqual(i.side,side);self.assertEqual(i.strategy,name);self.assertGreater(i.qty,0)
+            self.assertLessEqual(i.limit,original.limit+1e-8)
             state=r.transaction(lambda s,_:s)
             if mode=="timeout":
                 self.assertTrue(state["unresolved"]);self.assertFalse(ctrl.read()["enabled"])
@@ -110,11 +112,11 @@ class WorkerRecoveryTests(unittest.TestCase):
             self.assertFalse(c.read()["enabled"]);self.assertFalse(r.venue.orders)
 
 
-class PaperDollarCopyTests(unittest.TestCase):
-    def test_same_paper_amount_across_live_balances_or_skip(self):
+class ModelRiskCopyTests(unittest.TestCase):
+    def test_live_risk_amount_across_balances_or_skip(self):
         # Not a venue test: every submission uses FakeVenue.
         name="Dislocation"
-        for cash,expected in ((10,False),(25,True),(100,True),(10000,True)):
+        for cash,expected in ((10,False),(25,False),(100,True),(10000,True)):
             with self.subTest(cash=cash),tempfile.TemporaryDirectory() as d:
                 first,second=list(fixture(name,"UP"));clock=[first[2]]
                 c=Control(d+"/db",env={"LIVE_RUNNER_PASSCODE":SECRET,"POLYMARKET_LIVE_TRADING":"1"},clock=lambda:clock[0])
@@ -126,12 +128,12 @@ class PaperDollarCopyTests(unittest.TestCase):
                     r.offer(*frame,copies_for(paper,name,frame));r.step(*frame)
                 self.assertEqual(bool(v.orders),expected)
                 if expected:
-                    i=v.orders[0];self.assertEqual(i.qty,paper["positions"][0]["qty"])
-                    self.assertAlmostEqual(i.modeled_gross+i.modeled_fee,paper["positions"][0]["cost"])
-                    from horizon.live_intents import copy_limit
-                    _,max_cost=copy_limit(i,clock[0])
-                    self.assertLessEqual(max_cost,i.modeled_gross+i.modeled_fee+.0100001)
-                else:self.assertIn("Insufficient",c.read()["reason"])
+                    i=v.orders[0]
+                    from horizon.live_intents import maximum_debit,live_budget
+                    account=core.new_account();account.update(cash=cash,equity=cash,peak=cash)
+                    self.assertLessEqual(maximum_debit(i.qty,i.limit,clock[0]),live_budget(name,account,i.limit,clock[0],i.model_position)+1e-8)
+                    if cash==100:self.assertNotEqual(i.qty,paper["positions"][0]["qty"])
+                else:self.assertIn("budget",c.read()["reason"])
 
     def test_no_replay_of_entry_while_off(self):
         name="Ultra Opportunity";frame=next(fixture(name,"UP"));clock=[frame[2]]
@@ -161,12 +163,12 @@ class EarlyExitCopyTests(unittest.TestCase):
                         books={contract.slug:b};prior=luxury_match.before(state)
                         fee=core.sweep_details([(.50,1000)],40,core.theta_at(clock[0]))[2]
                         p=core.position(contract,side,40,20.,fee,clock[0],None,core.REVISION)
-                        p["execution_limit"]=.5;paper["positions"].append(p)
+                        p["execution_limit"]=.5;p["research_probability_proxy"]=.9;p["research_edge_floor"]=.015;paper["positions"].append(p)
                         copies=paper_entries(state,prior,books,clock[0]);self.assertEqual(len(copies),1)
                         runner.offer([(contract,b,{})],books,clock[0],copies);runner.step([(contract,b,{})],books,clock[0])
                         self.assertEqual(len(venue.orders),1)
                         held=runner.transaction(lambda s,_:s["accounts"][name]["positions"][0]["qty"])
-                        self.assertEqual(held,40)
+                        self.assertGreater(held,0)
                         with self.assertRaises(ControlError):c.select("Consensus Scaled",SECRET,True)
                         clock[0]=330.;runner.transaction(lambda s,_:s.update(heartbeat=clock[0]))
                         b=Book([(.60,1000)],[(.61,1000)],clock[0],0,clock[0])
@@ -179,7 +181,7 @@ class EarlyExitCopyTests(unittest.TestCase):
                         runner.offer([(contract,b,{})],books,clock[0],exits);runner.step([(contract,b,{})],books,clock[0])
                         self.assertEqual(len(venue.orders),2);self.assertEqual(venue.orders[-1].action,"SELL");self.assertEqual(venue.orders[-1].qty,held)
                         a=runner.transaction(lambda s,_:s["accounts"][name])
-                        remaining=0 if mode=="full" else 20 if mode=="partial" else 40
+                        remaining=0 if mode=="full" else held-held//2 if mode=="partial" else held
                         self.assertEqual(sum(p["qty"] for p in a["positions"]),remaining)
                         runner.offer([(contract,b,{})],books,clock[0],exits);runner.step([(contract,b,{})],books,clock[0])
                         self.assertEqual(len(venue.orders),2)
