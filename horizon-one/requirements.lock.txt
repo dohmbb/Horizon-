@@ -3,3 +3,5 @@ cryptography==50.0.0
 psycopg==3.2.10
 psycopg-binary==3.2.10
 websockets==16.0
+polymarket-us==2.4.1
+httpx[socks]==0.28.1

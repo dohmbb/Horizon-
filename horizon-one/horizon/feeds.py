@@ -169,7 +169,12 @@ def http_age(headers,received):
     return max(age,clock_age,0.)
 
 def pm_book(contract):
-    d,t,l,h=get(PM+"/markets/"+quote(contract.slug)+"/book",with_headers=True)
+    # The public gateway caches the unqualified book URL for up to 30 seconds.
+    # Use a shared two-second request bucket to request a current snapshot
+    # without changing contract identity or making extra retries. The normal
+    # HTTP cache, exchange timestamp, latency and rate-limit checks still apply.
+    bucket=int(time.time())//2*2
+    d,t,l,h=get(PM+"/markets/"+quote(contract.slug)+"/book?_ts="+str(bucket),with_headers=True)
     m=d["marketData"]
     if m["marketSlug"]!=contract.slug or m["state"]!="MARKET_STATE_OPEN": raise ValueError("Wrong or closed market")
     # Cache age is separate from last exchange transaction. A CDN hit is not a new book.

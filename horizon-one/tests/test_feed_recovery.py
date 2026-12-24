@@ -84,3 +84,16 @@ class FeedRecoveryTests(unittest.TestCase):
             d["marketData"]["transactTime"]=datetime.datetime.fromtimestamp(T,datetime.timezone.utc).isoformat()
             self.assertTrue(pm_book(self.c).fresh(T))
 
+    def test_rest_book_uses_bounded_fresh_request_bucket(self):
+        import datetime
+        from unittest.mock import patch
+        stamp=datetime.datetime.fromtimestamp(T,datetime.timezone.utc).isoformat()
+        d={"marketData":{"marketSlug":self.c.slug,"state":"MARKET_STATE_OPEN","transactTime":stamp,
+           "bids":[{"px":{"value":".4"},"qty":"10"}],"offers":[{"px":{"value":".6"},"qty":"10"}]}}
+        with patch("horizon.feeds.time.time",return_value=T+1.5),patch("horizon.feeds.get",return_value=(d,T,.1,{"Date":formatdate(T,usegmt=True)})) as get:
+            self.assertTrue(pm_book(self.c).fresh(T));self.assertTrue(pm_book(self.c).fresh(T))
+            self.assertEqual(get.call_args_list[0],get.call_args_list[1])
+            self.assertTrue(get.call_args.args[0].endswith("/book?_ts=1800000000"))
+        with patch("horizon.feeds.get",return_value=(d,T,.1,{"Date":formatdate(T,usegmt=True),"Age":"15"})):
+            self.assertFalse(pm_book(self.c).fresh(T))
+

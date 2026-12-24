@@ -5,6 +5,8 @@ and account identifiers never enter the public dashboard payload or logs.
 """
 import base64,binascii,json,os,threading,time
 from urllib.request import Request,build_opener,HTTPRedirectHandler
+from polymarket_us import PolymarketUS
+from polymarket_us.errors import APIStatusError, APIConnectionError, APITimeoutError
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 HOST="https://api.polymarket.us"
@@ -28,6 +30,15 @@ def signing_key(secret):
     except (ValueError,binascii.Error):raise CredentialFormatError("Polymarket US secret key is not valid Base64") from None
     if len(raw) not in (32,64):raise CredentialFormatError("Polymarket US secret key has invalid decoded length")
     return Ed25519PrivateKey.from_private_bytes(raw[:32])
+
+def sdk_client(env,timeout=5):
+    key_id="".join(env.get("POLYMARKET_US_KEY_ID","").split())
+    if not key_id or not key_id.isascii() or not all(c.isalnum() or c=="-" for c in key_id):
+        raise CredentialFormatError("Polymarket US key ID missing or malformed")
+    # Normalize only to the same seed already used by the raw signer.
+    key=signing_key(env.get("POLYMARKET_US_SECRET_KEY",""))
+    secret=base64.b64encode(key.private_bytes_raw()).decode()
+    return PolymarketUS(key_id=key_id,secret_key=secret,timeout=timeout,max_retries=0)
 
 def auth_headers(key_id,secret,method,path,now=None):
     key_id="".join(key_id.split())
@@ -53,16 +64,25 @@ def probe(env=None,opener=None,clock=time.time):
     if not key_id.strip() or not secret.strip():
         return {"state":"not_configured","checked_at":now}
     try:
-        req=Request(HOST+BALANCES,headers=headers(key_id,secret,"GET",BALANCES,now),method="GET")
-        transport=opener or build_opener(NoRedirect()).open
-        with transport(req,timeout=4) as response:
-            # Bound parsing; don't retain or emit account financial data.
-            payload=json.loads(response.read(65537))
+        if opener is None:
+            # Official SDK read-only check, independent of urllib order path.
+            with sdk_client(env,timeout=4) as client:
+                payload=client.account.balances()
+        else:
+            req=Request(HOST+BALANCES,headers=headers(key_id,secret,"GET",BALANCES,now),method="GET")
+            with opener(req,timeout=4) as response:
+                payload=json.loads(response.read(65537))
         rows=payload.get("balances")
         if not isinstance(rows,list) or not rows or not any(isinstance(row,dict) and
             row.get("currency")=="USD" and "buyingPower" in row for row in rows):
             return {"state":"unverified","checked_at":now}
         return {"state":"connected_read_only","checked_at":now}
+    except APIStatusError as ex:
+        return {"state":"unverified","checked_at":now,"reason":f"Official SDK balance request HTTP {ex.status_code}"}
+    except CredentialFormatError as ex:
+        return {"state":"unverified","checked_at":now,"reason":str(ex)}
+    except (APIConnectionError,APITimeoutError):
+        return {"state":"unverified","checked_at":now,"reason":"Official SDK balance connection failed or timed out"}
     except Exception:
         return {"state":"unverified","checked_at":now}
 
