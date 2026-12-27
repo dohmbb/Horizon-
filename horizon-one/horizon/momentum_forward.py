@@ -3,14 +3,14 @@ import datetime, json, math, os, queue, statistics, threading, time
 from collections import deque
 from dataclasses import dataclass
 
-VERSION="momentum-forward-v1"
+VERSION="momentum-forward-v2"
 STAKE=10.0
 INITIAL_STOP=-1.5
 LOOKBACK=20
 MIN_BPS=1.0
 MIN_EFF=.5
-MIN_PRICE=.50
-MAX_PRICE=.55
+MIN_PRICE=0.0
+MAX_PRICE=.65
 ENTRY_DEADLINE=3.0
 MAX_EVENT_AGE=1.0
 DURATION=72*3600
@@ -24,17 +24,31 @@ LOCK=1435521205
 def fee(q,p):
     return round(THETA*q*p*(1-p),2)
 
+def entry_plan(asks):
+    # Same whole-contract, max-$10 limit sizing for paper and live.
+    # Take the first executable book; never pay above the ceiling.
+    valid=[(p,n) for p,n in asks if math.isfinite(p) and math.isfinite(n) and 0<p<=MAX_PRICE+1e-9 and n>=1]
+    valid.sort()
+    for limit in sorted({math.ceil(p*100-1e-9)/100 for p,_ in valid}):
+        if not 0<limit<=MAX_PRICE:continue
+        qty=math.floor((STAKE+1e-9)/limit)
+        remaining=qty;cost=fees=0.
+        for p,n in valid:
+            if p>limit+1e-9:break
+            q=min(remaining,math.floor(n+1e-9))
+            cost+=q*p;fees+=fee(q,p);remaining-=q
+            if remaining==0:break
+        if qty>0 and remaining==0:return qty,limit,cost,fees
+    return None
+
 def entry_fill(asks):
-    # Buy exactly ~$10 notional; no fills above 55 cents, no imaginary liquidity.
-    remaining=STAKE; qty=cost=fees=0.
-    for p,n in asks:
-        if not 0<p<=MAX_PRICE+1e-9:break
-        q=math.floor(min(n,remaining/p)*100+1e-8)/100
-        if q<=0:continue
-        qty+=q;cost+=q*p;fees+=fee(q,p);remaining=STAKE-cost
-        if remaining<.01:break
-    if cost<STAKE-.011 or not qty or cost/qty<MIN_PRICE-1e-9:return None
-    return qty,cost,fees
+    plan=entry_plan(asks)
+    return None if plan is None else (plan[0],plan[2],plan[3])
+
+def entry_rejection(asks):
+    if not asks:return "opening_book_empty"
+    if asks[0][0]>MAX_PRICE+1e-9:return "opening_above_65c"
+    return "insufficient_depth_under_65c"
 
 def sell_fill(bids,qty):
     remaining=qty;net=0.;gross=0.;fees=0.
@@ -149,7 +163,7 @@ class Trial:
         from .feeds import get,epoch,levels
         from .stream import URI,auth_headers,subscribe_message,safe_socket_error
         from websockets.sync.client import connect
-        row={"start":start,"slug":slug(start),"status":"preparing","reason":None}
+        row={"start":start,"slug":slug(start),"status":"preparing","reason":None,"strategy_version":VERSION}
         self.emit(row)
         position=False;decision=None;due=0.;exit_due=None;peak=-1e9
         long_up=None;wire="documented";last_x=None;last_fill_x=None;rtt=None;first_open=None;end=start+300
@@ -212,11 +226,11 @@ class Trial:
                                 candidate=entry_fill(asks)
                                 if not due:
                                     if not candidate:
-                                        row["reason"]="opening_price_or_depth";continue
+                                        row["reason"]=entry_rejection(asks);row["last_ask"]=asks[0][0];continue
                                     due=received+rtt/2;row.update(decision_ms=round((received-start)*1000,2),decision_ask=asks[0][0],decision_bid=bids[0][0],decision_exchange_age_ms=round((received-x)*1000,2),reason=None);continue
                                 if received<due:continue
                                 if not candidate:
-                                    row["reason"]="entry_slipped_outside_limit";due=0.;continue
+                                    row["reason"]=entry_rejection(asks);row["last_ask"]=asks[0][0];due=0.;continue
                                 q,c,f=candidate
                                 position=True;row.update(status="open",entry_ms=round((received-start)*1000,2),entry_time=received,entry_exchange_age_ms=round((received-x)*1000,2),entry_price=c/q,qty=q,remaining=q,cost=c,entry_fee=f,proceeds=0.,peak=None,stop=INITIAL_STOP,reason=None);self.emit(row)
                             val,_,_,rem=sell_fill(bids,row["remaining"])

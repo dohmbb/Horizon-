@@ -5,7 +5,7 @@ uncertain POST. The live engine and legacy Live Runner cannot both be armed.
 import hmac,json,math,os,threading,time,uuid
 from dataclasses import dataclass,asdict
 from .momentum_forward import (STAKE,INITIAL_STOP,MIN_PRICE,MAX_PRICE,ENTRY_DEADLINE,MAX_EVENT_AGE,
-    FEE_EXPIRY,DURATION,THETA,PM,slug,entry_fill,sell_fill,stop_floor,signal,verify_metadata)
+    FEE_EXPIRY,DURATION,THETA,PM,slug,entry_plan,entry_rejection,sell_fill,stop_floor,signal,verify_metadata)
 from .live_control import Control,ControlError,TABLE,runtime
 from .live_execution import Venue,terminal,synchronous_terminal,safe_failure
 
@@ -33,7 +33,7 @@ def public(s,configured):
             "execution_available":bool(configured and healthy and not s["unresolved"] and not s["position"] and s.get("spot_ready")),
             "position_open":bool(s["position"]),"unresolved":bool(s["unresolved"]),"reason":s["reason"] if healthy else "Live worker unavailable; no new orders",
             "entries":s["entries"],"closed":s["closed"],"last_ack_ms":s["last_ack_ms"],"last_fill_ms":s.get("last_fill_ms"),
-            "expires_at":s["expires_at"],"strategy":"Momentum Carryover","stake":STAKE}
+            "expires_at":s["expires_at"],"strategy":"Momentum Carryover","stake":STAKE,"max_entry_price":MAX_PRICE,"last_window":s.get("last_window")}
 
 def read(url):
     c=Control("",url)
@@ -97,19 +97,10 @@ class Order:
     def yes_side(self):return (self.side=="UP")==self.long_up
 
 def buy_order(asks,market,side,long_up):
-    # Integer venue quantities, $10 maximum notional even at the limit.
-    # Pick the tightest limit that can fill the most shares within cap.
-    if entry_fill(asks) is None:return None
-    for limit in sorted({p for p,_ in asks if MIN_PRICE<=p<=MAX_PRICE}):
-        qty=math.floor((STAKE+1e-9)/limit)
-        remaining=qty;cost=0
-        for p,n in asks:
-            if p>limit+1e-9:break
-            q=min(remaining,math.floor(n+1e-9));cost+=q*p;remaining-=q
-            if remaining<=0:break
-        if remaining==0 and MIN_PRICE-1e-9<=cost/qty<=MAX_PRICE+1e-9:
-            return Order(market,side.upper(),long_up,qty,limit,"BUY")
-    return None
+    plan=entry_plan(asks)
+    if plan is None:return None
+    qty,limit,_,_=plan
+    return Order(market,side.upper(),long_up,qty,limit,"BUY")
 
 def sell_order(bids,pos):
     qty=int(pos["qty"]);remain=qty;limit=None
@@ -196,7 +187,10 @@ class Engine:
                     and now-received<=MAX_EVENT_AGE and -.25<=now-x<=MAX_EVENT_AGE and now<start+300
                     and (i.action!="BUY" or now<=start+ENTRY_DEADLINE))
         def reserve(db,s):
-            if not ready(db,s) or s["unresolved"]:return False
+            if not ready(db,s) or s["unresolved"]:
+                if i.action=="BUY" and s["enabled"] and s["epoch"]==epoch and not s["unresolved"]:
+                    s["reason"]="Entry rejected by freshness, deadline or account interlock"
+                return False
             if i.action=="BUY":
                 if s["position"] or s["last_entry_start"]==start or s["armed_at"]>=start or cash<STAKE+THETA*STAKE:return False
                 s["last_entry_start"]=start
@@ -271,12 +265,19 @@ class Engine:
         from .stream import URI,auth_headers,subscribe_message
         from websockets.sync.client import connect
         end=start+300;last_x=None;side=None;peak=-1e9;exit_latched=False;entry_attempted=False;last_sell_x=None
+        diag={"start":start,"reason":"no_executable_opening_book","first_open_ms":None,"last_ask":None}
         try:
             # Preverify upcoming market and account before the boundary, not at entry.
-            long_up=verify_metadata(get(PM+"/market/slug/"+slug(start))[0]["market"],start)
+            long_up=None
+            while time.time()<start-3 and not self.trial.stop.is_set():
+                try:
+                    long_up=verify_metadata(get(PM+"/market/slug/"+slug(start))[0]["market"],start);break
+                except Exception:self.trial.stop.wait(.5)
+            if long_up is None:
+                diag["reason"]="unverified_upcoming_market";return
             cash,positions,orders=self.venue.snapshot()
             if positions or orders or cash<STAKE+THETA*STAKE:
-                self.tx(lambda db,s:s.update(enabled=False,reason="Untracked inventory or insufficient funds; orders OFF"));return
+                diag["reason"]="inventory_or_funds";self.tx(lambda db,s:s.update(enabled=False,reason="Untracked inventory or insufficient funds; orders OFF"));return
             wire="documented"
             while time.time()<end and not self.trial.stop.is_set():
                 state=self.get()
@@ -296,6 +297,7 @@ class Engine:
                             if d.get("error"):raise ValueError("subscription rejected")
                             m=d.get("marketData") or d.get("market_data") or {}
                             if m.get("marketSlug",m.get("market_slug"))!=slug(start) or m.get("state")!="MARKET_STATE_OPEN" or t<start:continue
+                            if diag["first_open_ms"] is None:diag["first_open_ms"]=round((t-start)*1000,2)
                             try:x=timestamp(m.get("transactTime",m.get("transact_time")))
                             except Exception:continue
                             if x<start or (last_x is not None and x<last_x) or not -.25<=t-x<=MAX_EVENT_AGE:continue
@@ -305,10 +307,13 @@ class Engine:
                             if p:side=p["side"]
                             elif side is None:
                                 with self.trial.lock:details,reason=signal(list(self.trial.samples),start)
-                                if reason:return
-                                side=details["side"].upper()
+                                diag["signal"]=details
+                                if reason:diag["reason"]=reason;return
+                                side=details["side"].upper();diag["side"]=side
                             if side=="DOWN":bids,asks=[(round(1-v,8),q) for v,q in asks],[(round(1-v,8),q) for v,q in bids]
-                            if not bids or not asks or bids[0][0]>=asks[0][0]:continue
+                            if not bids or not asks or bids[0][0]>=asks[0][0]:
+                                if not p:diag["reason"]="opening_book_empty_or_crossed"
+                                continue
                             if s["unresolved"]:continue
                             # Do not wait for the simulated paper trade.
                             if p is None:
@@ -317,9 +322,13 @@ class Engine:
                                     # Re-read after the order thread has committed the fill.
                                     if self.get()["position"] or self.get()["unresolved"]:continue
                                     return
+                                diag["last_ask"]=asks[0][0]
                                 i=buy_order(asks,slug(start),side,long_up)
                                 if i and t<=start+ENTRY_DEADLINE:
+                                    diag.update(reason="entry_dispatched",decision_ms=round((t-start)*1000,2),limit=i.limit,qty=i.qty)
                                     entry_attempted=self.launch(self.submit,i,start,epoch,t,x,cash)
+                                    if not entry_attempted:diag["reason"]="order_worker_busy"
+                                elif not i:diag["reason"]=entry_rejection(asks)
                                 continue
                             if p["slug"]!=slug(start):return
                             val,_,_,remaining=sell_fill(bids,p["qty"])
@@ -334,8 +343,19 @@ class Engine:
                             if exit_latched and (last_sell_x is None or x>last_sell_x):
                                 i=sell_order(bids,p)
                                 if i and self.launch(self.submit,i,start,epoch,t,x,cash,{"peak":peak,"stop":stop_floor(peak)}):last_sell_x=x
-                except Exception:wire="sdk" if wire=="documented" else "documented";time.sleep(.15)
+                except Exception as ex:
+                    if diag["first_open_ms"] is None:diag["reason"]="market_stream:"+type(ex).__name__
+                    wire="sdk" if wire=="documented" else "documented";time.sleep(.15)
         except Exception as ex:
+            diag["reason"]="worker:"+type(ex).__name__
             print("Momentum live rollover:",type(ex).__name__,flush=True)
         finally:
+            # Diagnostic write happens after entry path, never on the opening critical path.
+            def record(db,s):
+                if s["epoch"]!=epoch:return
+                s["last_window"]=diag
+                if s["enabled"] and not entry_attempted and not s["position"] and not s["unresolved"]:
+                    s["reason"]="Rollover skipped: "+diag["reason"]
+            try:self.tx(record)
+            except Exception as ex:print("Momentum diagnostic:",type(ex).__name__,flush=True)
             with self.guard:self.active.discard(start)
