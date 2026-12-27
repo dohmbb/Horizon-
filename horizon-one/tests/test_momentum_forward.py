@@ -19,6 +19,23 @@ class MomentumTest(unittest.TestCase):
         s=[(i,50000+i) for i in range(79,100)]+[(100.1,49000)]
         d,reason=signal(s,100)
         self.assertIsNone(reason);self.assertEqual(d["side"],"Up")
+    def test_rollover_relaxed_consistency_in_both_directions(self):
+        # 20-second choppy move: net 10, path 82; valid under 10%, not 50%.
+        p=[50000]+[50004 if i%2 else 50000 for i in range(1,20)]+[50010]
+        for values,side in [(p,"Up"),([100000-v for v in p],"Down")]:
+            d,reason=signal(list(zip(range(80,101),values)),100)
+            self.assertIsNone(reason)
+            self.assertGreaterEqual(d["efficiency"],.10)
+            self.assertLess(d["efficiency"],.50)
+            self.assertEqual(d["side"],side)
+    def test_noise_filters_still_apply(self):
+        p=[50000]+[50020 if i%2 else 50000 for i in range(1,20)]+[50010]
+        d,reason=signal(list(zip(range(80,101),p)),100)
+        self.assertEqual(reason,"no_momentum")
+        self.assertEqual(d["rejected_gate"],"minimum_path_efficiency")
+        d,reason=signal([(i,50000+(i-80)*.1) for i in range(80,101)],100)
+        self.assertEqual(reason,"no_momentum")
+        self.assertEqual(d["rejected_gate"],"minimum_move_bps")
     def test_gap(self):
         self.assertEqual(signal([(79,50000),(99,50100)],100)[1],"spot_gap")
 if __name__=="__main__":unittest.main()

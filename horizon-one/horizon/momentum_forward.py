@@ -3,12 +3,12 @@ import datetime, json, math, os, queue, statistics, threading, time
 from collections import deque
 from dataclasses import dataclass
 
-VERSION="momentum-forward-v2"
+VERSION="momentum-forward-v3"
 STAKE=10.0
 INITIAL_STOP=-1.5
 LOOKBACK=20
 MIN_BPS=1.0
-MIN_EFF=.5
+MIN_EFF=.10
 MIN_PRICE=0.0
 MAX_PRICE=.65
 ENTRY_DEADLINE=3.0
@@ -77,7 +77,10 @@ def signal(samples,start):
     path=sum(abs(b[1]-a[1]) for a,b in zip(series,series[1:]))
     efficiency=abs(series[-1][1]-series[0][1])/path if path else 0.
     details={"bps":move,"efficiency":efficiency,"spot_last_age_ms":round((start-after[-1][0])*1000,2),"spot_samples":len(series)}
-    if abs(move)<MIN_BPS or efficiency<MIN_EFF:return details,"no_momentum"
+    if abs(move)<MIN_BPS:
+        details["rejected_gate"]="minimum_move_bps";return details,"no_momentum"
+    if efficiency<MIN_EFF:
+        details["rejected_gate"]="minimum_path_efficiency";return details,"no_momentum"
     details["side"]="Up" if move>0 else "Down"
     return details,None
 
