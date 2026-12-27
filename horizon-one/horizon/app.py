@@ -264,6 +264,11 @@ def serve(path,port,postgres_url=None):
                 data=Path(__file__).with_name("luxury.html").read_bytes();ctype="text/html"
             elif url.path in ("/legacy","/legacy.html"):
                 data=Path(__file__).with_name("dashboard.html").read_bytes();ctype="text/html"
+            elif url.path=="/momentum":
+                data=Path(__file__).with_name("momentum.html").read_bytes();ctype="text/html; charset=utf-8"
+            elif url.path=="/api/horizon/momentum":
+                from .momentum_forward import snapshot
+                data=json.dumps(snapshot(postgres_url),allow_nan=False,separators=(",",":")).encode();ctype="application/json"
             elif url.path=="/api/horizon/luxury":
                 from .luxury import dashboard_snapshot
                 state=dashboard_snapshot(postgres_url,compact=parse_qs(url.query).get("view")==["dashboard"])
@@ -413,6 +418,9 @@ def main():
                 threading.Thread(target=research_worker,args=(a.db,pg),daemon=True,name="research15-paper").start()
             from .luxury import worker as luxury_worker
             threading.Thread(target=luxury_worker,args=(a.db,pg),daemon=True,name="luxury-paper").start()
+            if pg:
+                from .momentum_forward import worker as momentum_worker
+                threading.Thread(target=momentum_worker,args=(pg,),daemon=True,name="momentum-forward-paper").start()
         serve(a.db,a.port,pg)
 if __name__=="__main__":main()
 
