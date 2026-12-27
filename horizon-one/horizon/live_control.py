@@ -109,6 +109,13 @@ class Control:
                 db.execute(f"UPDATE {TABLE} SET failures=?,blocked_until=? WHERE id=1",(failures,cooldown))
                 db.execute("COMMIT");raise ControlError(403,"Owner authentication failed")
             s=runtime(db)
+            # The fast rollover lane shares this lock and real account. Never arm both.
+            if self.pg and (enabled is True or (s["enabled"] and enabled is not False)):
+                if db.execute("SELECT to_regclass('momentum_forward.live_control') IS NOT NULL").fetchone()[0]:
+                    row=db.execute("SELECT payload FROM momentum_forward.live_control WHERE id=1").fetchone()
+                    other=json.loads(row[0]) if row else {}
+                    if other.get("enabled") or other.get("position") or other.get("unresolved"):
+                        db.execute("COMMIT");raise ControlError(423,"Momentum Carryover is armed or has unreconciled holdings")
             if enabled is True and not public(s,now,self.configured())["execution_available"]:
                 db.execute("COMMIT");raise ControlError(423,"Live worker or execution interlock not ready")
             if s["unresolved"] and model!=s["selected"] and enabled is not False:

@@ -266,6 +266,9 @@ def serve(path,port,postgres_url=None):
                 data=Path(__file__).with_name("dashboard.html").read_bytes();ctype="text/html"
             elif url.path=="/momentum":
                 data=Path(__file__).with_name("momentum.html").read_bytes();ctype="text/html; charset=utf-8"
+            elif url.path=="/api/horizon/momentum-live":
+                from .momentum_live import read
+                data=json.dumps(read(postgres_url),allow_nan=False,separators=(",",":")).encode();ctype="application/json"
             elif url.path=="/api/horizon/momentum":
                 from .momentum_forward import snapshot
                 data=json.dumps(snapshot(postgres_url),allow_nan=False,separators=(",",":")).encode();ctype="application/json"
@@ -344,7 +347,8 @@ def serve(path,port,postgres_url=None):
             self.send_response(200);self.send_header("Content-Type",ctype);self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
         def do_POST(self):
             # Authenticated owner control; order submission is isolated in the leader worker.
-            if urlsplit(self.path).path!="/api/horizon/live-control":
+            route=urlsplit(self.path).path
+            if route not in ("/api/horizon/live-control","/api/horizon/momentum-live"):
                 self.send_error(404);return
             origin=self.headers.get("Origin","")
             host=self.headers.get("Host","")
@@ -357,10 +361,15 @@ def serve(path,port,postgres_url=None):
                 length=int(self.headers.get("Content-Length","0"))
                 if not 0<length<=4096:raise ValueError()
                 body=json.loads(self.rfile.read(length))
-                if set(body) not in ({"selected","passcode"},{"selected","passcode","enabled"}):raise ValueError()
+                if route=="/api/horizon/momentum-live":
+                    if set(body)!={"passcode","enabled"}:raise ValueError()
+                elif set(body) not in ({"selected","passcode"},{"selected","passcode","enabled"}):raise ValueError()
             except Exception:self.send_error(400,"Invalid request");return
             try:
-                result=controls.select(body["selected"],body["passcode"],body.get("enabled"));status=200
+                if route=="/api/horizon/momentum-live":
+                    from .momentum_live import toggle
+                    result=toggle(postgres_url,body["passcode"],body["enabled"]);status=200
+                else:result=controls.select(body["selected"],body["passcode"],body.get("enabled"));status=200
             except ControlError as ex:result={"error":str(ex)};status=ex.status
             except Exception:result={"error":"Live controls unavailable"};status=503
             data=json.dumps(result,allow_nan=False).encode()
@@ -393,6 +402,10 @@ def main():
     p=argparse.ArgumentParser();p.add_argument("--db",default=os.getenv("HORIZON_DB","data/spotlag.sqlite"));p.add_argument("--port",type=int,default=int(os.getenv("PORT","8000")));p.add_argument("--collect-only",action="store_true")
     a=p.parse_args();Path(a.db).parent.mkdir(parents=True,exist_ok=True)
     pg=os.getenv("DATABASE_URL")
+    if pg:
+        # Preload the Postgres driver on the main thread to avoid concurrent-import races.
+        import psycopg
+        from psycopg.types.json import Jsonb
     if os.getenv("NODE_ENV")=="production" and not pg:
         raise RuntimeError("Production requires durable DATABASE_URL; refusing to start ephemeral ledger")
     # PostgreSQL owns cross-instance exclusion. Local SQLite still needs

@@ -106,9 +106,9 @@ def snapshot(url):
     return {"version":VERSION,"paper_only":True,"starting_balance":1000,"balance_realized":round(balance,2),"net_pnl":round(pnl,2),"closed_trades":n,"wins":sum(p>0 for p in profits),"losses":sum(p<0 for p in profits),"max_drawdown":round(dd,2),"windows":len(windows),"skips":{k:sum(x.get("reason")==k for x in windows) for k in sorted({x.get("reason") for x in windows if x.get("reason")})},"start":started,"end":started+DURATION,"heartbeat":heartbeat,"status":state.get("status") if state.get("status")=="complete" or time.time()-heartbeat<15 else "stale","feed":state,"first_open_median_ms":round(statistics.median(lat),1) if lat else None,"entry_median_ms":round(statistics.median(entries),1) if entries else None,"open_positions":[x for x in windows if x.get("status") in ("open","settlement_pending")],"recent_windows":windows[-30:],"parameters":{"lookback_s":LOOKBACK,"min_move_bps":MIN_BPS,"min_path_efficiency":MIN_EFF,"entry_price":[MIN_PRICE,MAX_PRICE],"entry_deadline_s":ENTRY_DEADLINE,"stake":STAKE,"initial_stop":INITIAL_STOP,"ladder_profit_start":1,"ladder_step":.5,"fee_coefficient":THETA,"rebates":False,"latency_model":"pre-open authenticated websocket ping RTT / 2, next received executable book; not verified order RTT","signal_feed":"Coinbase BTC-USD ticker (BRTI proxy)"}}
 
 class Trial:
-    def __init__(self,db,started):
-        self.db=db;self.started=started;self.samples=deque(maxlen=20000);self.lock=threading.RLock()
-        self.pending=queue.Queue();self.stop=threading.Event();self.feed={"status":"warming_up","spot":"connecting","market":"waiting"};self.active=set()
+    def __init__(self,db,started,url):
+        self.db=db;self.started=started;self.url=url;self.samples=deque(maxlen=20000);self.lock=threading.RLock()
+        self.pending=queue.Queue();self.stop=threading.Event();self.feed={"status":"warming_up","spot":"connecting","market":"waiting"};self.active=set();self.live=None
     def emit(self,row):
         self.pending.put(dict(row))
     def setfeed(self,**values):
@@ -249,6 +249,8 @@ class Trial:
     def run(self):
         from psycopg.types.json import Jsonb
         threading.Thread(target=self.spot_worker,daemon=True,name="momentum-btc-feed").start()
+        from .momentum_live import Engine as LiveEngine
+        self.live=LiveEngine(self.url,self);self.live.start()
         # Resume interrupted positions by official settlement; never fabricate an exit during downtime.
         for (r,) in self.db.execute("SELECT data FROM momentum_forward.windows WHERE data->>'status' IN ('open','preparing')").fetchall():
             r.update(status="settlement_pending" if r["status"]=="open" else "skipped",reason="interrupted")
@@ -293,17 +295,17 @@ class Trial:
 
 def worker(url):
     if not url:return
-    from psycopg.types.json import Jsonb
     while True:
         trial=None
         try:
+            from psycopg.types.json import Jsonb
             with connect_db(url) as db:
                 if not db.execute("SELECT pg_try_advisory_lock(%s)",(LOCK,)).fetchone()[0]:time.sleep(3);continue
                 setup(db)
                 now=time.time()
                 db.execute("INSERT INTO momentum_forward.trial(id,started,heartbeat,state) VALUES(1,%s,%s,%s) ON CONFLICT DO NOTHING",(now,now,Jsonb({"status":"starting"})))
                 started=db.execute("SELECT started FROM momentum_forward.trial WHERE id=1").fetchone()[0]
-                trial=Trial(db,started);trial.run();return
+                trial=Trial(db,started,url);trial.run();return
         except Exception as ex:
             print("Momentum paper trial:",type(ex).__name__,flush=True)
         finally:
