@@ -50,7 +50,9 @@ def toggle(url,passcode,enabled):
     db=c.connect()
     try:
         c.lock(db);setup(db)
-        failures,blocked=db.execute(f"SELECT failures,blocked_until FROM {TABLE} WHERE id=1").fetchone()
+        auth_row=db.execute(f"SELECT failures,blocked_until FROM {TABLE} WHERE id=1").fetchone()
+        # Postgres Row is a Mapping: iteration yields column names, not values.
+        failures,blocked=auth_row[0],auth_row[1]
         now=time.time()
         if blocked>now:db.execute("COMMIT");raise ControlError(429,"Try again later")
         if not hmac.compare_digest(secret.encode(),passcode.encode()):
@@ -64,6 +66,7 @@ def toggle(url,passcode,enabled):
             # Authenticated account preflight only on arm, outside the opening-critical path.
             venue=Venue(c.env)
             try:cash,positions,orders=venue.snapshot()
+            except Exception as ex:raise ControlError(503,"Account verification failed: "+safe_failure(ex)) from None
             finally:venue.close()
             if positions or orders:raise ControlError(423,"Untracked venue position or open order; reconcile before enabling")
             if cash<STAKE+THETA*STAKE:raise ControlError(423,"Buying power insufficient for $10 position plus fees")

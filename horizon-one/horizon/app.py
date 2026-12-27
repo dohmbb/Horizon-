@@ -371,7 +371,9 @@ def serve(path,port,postgres_url=None):
                     result=toggle(postgres_url,body["passcode"],body["enabled"]);status=200
                 else:result=controls.select(body["selected"],body["passcode"],body.get("enabled"));status=200
             except ControlError as ex:result={"error":str(ex)};status=ex.status
-            except Exception:result={"error":"Live controls unavailable"};status=503
+            except Exception as ex:
+                print("Live control activation failed:",route,type(ex).__name__,getattr(ex,"sqlstate",None),flush=True)
+                result={"error":"Live controls unavailable; server logged the failure"};status=503
             data=json.dumps(result,allow_nan=False).encode()
             self.send_response(status);self.send_header("Content-Type","application/json")
             self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(data)))
