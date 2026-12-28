@@ -38,6 +38,20 @@ class LivePlannerTests(unittest.TestCase):
         self.assertIn("momentum_reversed",s["reason"])
         self.assertEqual(s["last_attempt"]["stage"],"before_submission")
         self.assertTrue(s["enabled"])
+        self.assertIsNone(s["last_entry_start"])
+        # Reassess the opposite direction: first locally canceled intent never
+        # consumed the one-POST slot. Once an actual POST occurs, no second one.
+        engine.trial.confirm.side_effect=None
+        engine.trial.confirm.return_value=({"short_bps":-1},None)
+        engine.venue.submit.return_value={"id":"mock-order"};engine.recover=Mock()
+        start=now-.1
+        opposite=Order("market","DOWN",True,20,.50,"BUY")
+        with patch("horizon.momentum_live.legacy_idle",return_value=True):
+            engine.submit(opposite,start,7,now,now,50)
+            s["unresolved"]=None # simulated terminal no-fill; still must not POST again
+            engine.submit(opposite,start,7,now,now,50)
+        engine.venue.submit.assert_called_once_with(opposite)
+        self.assertEqual(s["last_entry_start"],start)
     def test_live_sends_once_when_direction_still_matches(self):
         engine=Engine.__new__(Engine)
         engine.control=Mock();engine.control.configured.return_value=True

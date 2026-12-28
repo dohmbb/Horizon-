@@ -218,10 +218,9 @@ class Engine:
                 return False
             if i.action=="BUY":
                 if s["position"] or s["last_entry_start"]==start or s["armed_at"]>=start or cash<STAKE+THETA*STAKE:return False
-                s["last_entry_start"]=start
             elif not s["position"] or s["position"]["slug"]!=i.market_slug or i.qty>s["position"]["qty"]:return False
             s["unresolved"]={"token":token,"order":asdict(i),"start":start,"venue_id":None,"decided_at":received,"reserved_at":time.time(),"trigger":trigger}
-            s["reason"]="IOC durably reserved";return True
+            s["reason"]="Order durably reserved";return True
         if not self.tx(reserve):return
         def send(db,s):
             u=s["unresolved"]
@@ -229,6 +228,9 @@ class Engine:
             gate=check(db,s,"before_submission")
             if gate:
                 s.update(unresolved=None,reason="Order skipped before submission: "+gate);return None
+            # Only an actual POST consumes the one-order allowance. A locally
+            # canceled reservation can be reassessed; uncertain POSTs never retry.
+            if i.action=="BUY":s["last_entry_start"]=start
             try:
                 a=time.time();r=self.venue.submit(i);b=time.time()
                 oid=r["id"]
@@ -346,12 +348,33 @@ class Engine:
                             last_x=x
                             bids=levels(m.get("bids",[]),True,True);asks=levels(m.get("offers",[]),False,True)
                             if not long_up:bids,asks=[(round(1-v,8),q) for v,q in asks],[(round(1-v,8),q) for v,q in bids]
+                            # A pre-submit cancellation or fill may have landed
+                            # while recv() was blocked. Read current state now.
+                            s=self.get()
+                            if not s["enabled"] or s["epoch"]!=epoch:return
+                            p=s["position"]
                             if p:side=p["side"]
-                            elif side is None:
-                                with self.trial.lock:details,reason=signal(list(self.trial.samples),start)
-                                diag["signal"]=details
-                                if reason:diag["reason"]=reason;return
-                                side=details["side"].upper();diag["side"]=side
+                            else:
+                                if s["unresolved"] or self.inflight:continue
+                                if s["last_entry_start"]==start:return
+                                if entry_attempted:
+                                    # The worker returned without a POST. Only a
+                                    # causal preflight rejection can be reassessed.
+                                    attempt=s.get("last_attempt") or {}
+                                    if attempt.get("start")!=start or attempt.get("reason") not in ("momentum_reversed","momentum_unconfirmed","spot_confirmation_unavailable","opening_quote_stale"):return
+                                    entry_attempted=False
+                                    diag["prepost_rejections"]=diag.get("prepost_rejections",0)+1
+                                if side is None:
+                                    with self.trial.lock:details,reason=signal(list(self.trial.samples),start)
+                                    diag["signal"]=details
+                                    if reason:diag["reason"]=reason;return
+                                    side=details["side"].upper();diag["side"]=side
+                                selected,confirmation,gate=self.trial.assess(start,t,side)
+                                diag["confirmation"]=confirmation
+                                if gate:diag["reason"]=gate;continue
+                                if selected.upper()!=side.upper():
+                                    diag["reassessments"]=diag.get("reassessments",0)+1
+                                    side=selected.upper();diag["side"]=side
                             if side=="DOWN":bids,asks=[(round(1-v,8),q) for v,q in asks],[(round(1-v,8),q) for v,q in bids]
                             if not bids or not asks or bids[0][0]>=asks[0][0]:
                                 if not p:diag["reason"]="opening_book_empty_or_crossed"
@@ -359,18 +382,7 @@ class Engine:
                             if s["unresolved"]:continue
                             # Do not wait for the simulated paper trade.
                             if p is None:
-                                if entry_attempted:
-                                    if self.inflight:continue
-                                    # Re-read after the order thread has committed the fill.
-                                    if self.get()["position"] or self.get()["unresolved"]:continue
-                                    return
                                 diag["last_ask"]=asks[0][0]
-                                confirmation,gate=self.trial.confirm(start,t,side)
-                                diag["confirmation"]=confirmation
-                                if gate:
-                                    diag["reason"]=gate
-                                    if gate=="momentum_reversed":return
-                                    continue
                                 i=buy_order(asks,slug(start),side,long_up)
                                 if i and t<=start+ENTRY_DEADLINE:
                                     diag.update(reason="entry_dispatched",decision_ms=round((t-start)*1000,2),limit=i.limit,qty=i.qty)

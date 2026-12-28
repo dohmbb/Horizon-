@@ -3,7 +3,7 @@ import datetime, json, math, os, queue, statistics, threading, time
 from collections import deque
 from dataclasses import dataclass
 
-VERSION="momentum-forward-v5"
+VERSION="momentum-forward-v6"
 STAKE=10.0
 INITIAL_STOP=-1.5
 LOOKBACK=20
@@ -113,6 +113,16 @@ def confirm_entry(samples,start,now,side):
     if direction*short_bps==0:return d,"momentum_unconfirmed"
     return d,None
 
+def reassess_entry(samples,start,now,preferred):
+    """Use the same causal confirmation for either direction during the opening only."""
+    if now>start+ENTRY_DEADLINE:return preferred,None,"opening_deadline_expired"
+    details,gate=confirm_entry(samples,start,now,preferred)
+    if gate!="momentum_reversed":return preferred,details,gate
+    opposite="Down" if preferred.upper()=="UP" else "Up"
+    other,other_gate=confirm_entry(samples,start,now,opposite)
+    if other_gate is None:return opposite,other,None
+    return preferred,details,gate
+
 def verify_metadata(m,start):
     from .feeds import epoch
     a=m["assetPriceTerms"];rule=str(m.get("description","")).lower()
@@ -159,6 +169,8 @@ class Trial:
         self.pending.put(dict(row))
     def confirm(self,start,now,side):
         with self.lock:return confirm_entry(list(self.samples),start,now,side)
+    def assess(self,start,now,side):
+        with self.lock:return reassess_entry(list(self.samples),start,now,side)
     def setfeed(self,**values):
         with self.lock:self.feed.update(values)
     def spot_worker(self):
@@ -254,15 +266,16 @@ class Trial:
                                     if rtt is None:row.update(status="skipped",reason="latency_unmeasured");return
                                     decision=received;due=0
                                 else:side=row["side"]
+                                selected,confirmation,gate=self.assess(start,received,side)
+                                row["entry_confirmation"]=confirmation
+                                if gate:
+                                    row["reason"]=gate;due=0.;continue
+                                if selected.upper()!=side.upper():
+                                    row["reassessments"]=row.get("reassessments",0)+1
+                                    side=selected;row["side"]=side;due=0.
                             if side=="Down":bids,asks=[(round(1-p,8),q) for p,q in asks],[(round(1-p,8),q) for p,q in bids]
                             if not bids or not asks or bids[0][0]>=asks[0][0]:continue
                             if not position:
-                                confirmation,gate=self.confirm(start,received,side)
-                                row["entry_confirmation"]=confirmation
-                                if gate:
-                                    row["reason"]=gate;due=0.
-                                    if gate=="momentum_reversed":row["status"]="skipped";return
-                                    continue
                                 candidate=entry_fill(asks)
                                 if not due:
                                     if not candidate:

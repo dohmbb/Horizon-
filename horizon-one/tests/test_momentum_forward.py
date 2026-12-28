@@ -1,5 +1,5 @@
 import unittest
-from horizon.momentum_forward import entry_fill,sell_fill,stop_floor,signal,confirm_entry
+from horizon.momentum_forward import entry_fill,sell_fill,stop_floor,signal,confirm_entry,reassess_entry
 class MomentumTest(unittest.TestCase):
     def test_ladder(self):
         for peak,expected in [(0,-1.5),(.99,-1.5),(1,.5),(1.49,.5),(1.5,1),(2,1.5),(2.9,2)]:
@@ -60,6 +60,16 @@ class MomentumTest(unittest.TestCase):
         samples=[(98.8,50004),(99.4,50003),(99.9,50002),(100.1,50001),(100.2,50000)]
         self.assertIsNone(confirm_entry(samples,100,100.2,"Down")[1])
         self.assertEqual(confirm_entry(samples,100,100.2,"Up")[1],"momentum_reversed")
+    def test_reassess_confirmed_reversal_within_deadline(self):
+        samples=[(98.8,50000),(99.4,50001),(99.9,50002),(100.1,50003),(100.2,50004),(100.3,49998)]
+        self.assertEqual(reassess_entry(samples,100,100.2,"Up")[0],"Up")
+        self.assertEqual(reassess_entry(samples,100,100.3,"Up")[0],"Down")
+        self.assertIsNone(reassess_entry(samples,100,100.3,"Up")[2])
+        self.assertEqual(reassess_entry(samples,100,103.01,"Up")[2],"opening_deadline_expired")
+    def test_reassess_disagreement_does_not_flip(self):
+        samples=[(98.8,50000),(99.4,50003),(99.9,50005),(100.1,50004)]
+        # short up, rollover down: neither side is fully confirmed.
+        self.assertEqual(reassess_entry(samples,100,100.1,"Up")[2],"momentum_reversed")
     def test_gap(self):
         self.assertEqual(signal([(79,50000),(99,50100)],100)[1],"spot_gap")
 if __name__=="__main__":unittest.main()
