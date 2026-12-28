@@ -1,4 +1,7 @@
 import unittest
+import time
+from unittest.mock import Mock,patch
+from horizon.momentum_live import Engine,blank
 from horizon.momentum_live import buy_order,sell_order,Order
 class LivePlannerTests(unittest.TestCase):
     def test_buy_quantity_and_price_cap(self):
@@ -17,6 +20,37 @@ class LivePlannerTests(unittest.TestCase):
             paper=entry_fill(asks);live=buy_order(asks,"test","Down",True)
             self.assertEqual(paper is None,live is None)
             if live:self.assertEqual(paper[0],live.qty);self.assertLessEqual(live.limit,.65)
+    def test_live_rechecks_direction_before_post(self):
+        engine=Engine.__new__(Engine)
+        engine.control=Mock();engine.control.configured.return_value=True
+        engine.venue=Mock();engine.trial=Mock();engine.trial.stop.is_set.return_value=False
+        # Original setup agrees on reservation; new information reverses before POST.
+        engine.trial.confirm.side_effect=[({"short_bps":1},None),({"short_bps":-1},"momentum_reversed")]
+        now=time.time();s=blank();s.update(enabled=True,epoch=7,heartbeat=now,expires_at=now+60,armed_at=now-60)
+        engine.tx=lambda fn:fn(None,s)
+        with patch("horizon.momentum_live.legacy_idle",return_value=True):
+            engine.submit(Order("market","UP",True,16,.62,"BUY"),now-.1,7,now,now,50)
+        engine.venue.submit.assert_not_called()
+        self.assertIsNone(s["unresolved"])
+        self.assertIn("momentum_reversed",s["reason"])
+        self.assertEqual(s["last_attempt"]["stage"],"before_submission")
+        self.assertTrue(s["enabled"])
+    def test_live_sends_once_when_direction_still_matches(self):
+        engine=Engine.__new__(Engine)
+        engine.control=Mock();engine.control.configured.return_value=True
+        engine.venue=Mock();engine.venue.submit.return_value={"id":"mock-order"}
+        engine.trial=Mock();engine.trial.stop.is_set.return_value=False
+        engine.trial.confirm.return_value=({"short_bps":1,"rollover_bps":1},None)
+        engine.recover=Mock()
+        now=time.time();s=blank();s.update(enabled=True,epoch=7,heartbeat=now,expires_at=now+60,armed_at=now-60)
+        engine.tx=lambda fn:fn(None,s)
+        order=Order("market","UP",True,16,.62,"BUY")
+        with patch("horizon.momentum_live.legacy_idle",return_value=True):
+            engine.submit(order,now-.1,7,now,now,50)
+        engine.venue.submit.assert_called_once_with(order)
+        engine.recover.assert_called_once()
+        self.assertEqual(s["last_attempt"]["stage"],"venue_acknowledged")
+        self.assertEqual(engine.trial.confirm.call_count,2)
     def test_sell_only_actual_inventory(self):
         p=dict(slug="test",side="DOWN",long_up=True,qty=18)
         i=sell_order([(.45,3),(.44,6)],p)

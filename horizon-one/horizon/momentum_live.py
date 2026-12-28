@@ -33,7 +33,7 @@ def public(s,configured):
             "execution_available":bool(configured and healthy and not s["unresolved"] and not s["position"] and s.get("spot_ready")),
             "position_open":bool(s["position"]),"unresolved":bool(s["unresolved"]),"reason":s["reason"] if healthy else "Live worker unavailable; no new orders",
             "entries":s["entries"],"closed":s["closed"],"last_ack_ms":s["last_ack_ms"],"last_fill_ms":s.get("last_fill_ms"),
-            "expires_at":s["expires_at"],"strategy":"Momentum Carryover","stake":STAKE,"max_entry_price":MAX_PRICE,"last_window":s.get("last_window")}
+            "expires_at":s["expires_at"],"strategy":"Momentum Carryover","stake":STAKE,"max_entry_price":MAX_PRICE,"last_window":s.get("last_window"),"last_attempt":s.get("last_attempt"),"realized_pnl":round(s["realized"],2)}
 
 def read(url):
     c=Control("",url)
@@ -180,16 +180,34 @@ class Engine:
         # Durable outbox before network. The reservation is protected by the same
         # global control lock as the existing runner and owner's OFF action.
         token=uuid.uuid4().hex
-        def ready(db,s):
+        def readiness(db,s):
+            if self.trial.stop.is_set() or not self.control.configured() or not s["enabled"] or s["epoch"]!=epoch:
+                return "orders_disarmed"
+            if not legacy_idle(db):return "account_interlock"
             now=time.time()
-            return (not self.trial.stop.is_set() and self.control.configured() and s["enabled"] and s["epoch"]==epoch
-                    and 0<=now-s["heartbeat"]<=5 and now<s["expires_at"] and legacy_idle(db)
-                    and now-received<=MAX_EVENT_AGE and -.25<=now-x<=MAX_EVENT_AGE and now<start+300
-                    and (i.action!="BUY" or now<=start+ENTRY_DEADLINE))
+            if not 0<=now-s["heartbeat"]<=5:return "heartbeat_stale"
+            if now>=s["expires_at"] or now>=start+300:return "session_expired"
+            if i.action=="BUY" and now>start+ENTRY_DEADLINE:return "opening_deadline_expired"
+            if now-received>MAX_EVENT_AGE or not -.25<=now-x<=MAX_EVENT_AGE:return "opening_quote_stale"
+            return None
+        def check(db,s,stage):
+            gate=readiness(db,s)
+            confirmation=None
+            if gate is None and i.action=="BUY":
+                confirmation,gate=self.trial.confirm(start,time.time(),i.side)
+                # Time used reading the spot history must count toward freshness too.
+                now=time.time()
+                if gate is None and (now-received>MAX_EVENT_AGE or not -.25<=now-x<=MAX_EVENT_AGE or now>start+ENTRY_DEADLINE):
+                    gate="opening_quote_stale"
+            if i.action=="BUY":
+                s["last_attempt"]={"start":start,"stage":stage,"reason":gate or "confirmed","decision_ms":round((received-start)*1000,2),
+                    "elapsed_ms":round((time.time()-received)*1000,2),"quote_age_ms":round((time.time()-x)*1000,2),"confirmation":confirmation}
+            return gate
         def reserve(db,s):
-            if not ready(db,s) or s["unresolved"]:
-                if i.action=="BUY" and s["enabled"] and s["epoch"]==epoch and not s["unresolved"]:
-                    s["reason"]="Entry rejected by freshness, deadline or account interlock"
+            if s["unresolved"]:return False
+            gate=check(db,s,"reservation")
+            if gate:
+                if i.action=="BUY" and s["enabled"] and s["epoch"]==epoch:s["reason"]="Entry skipped: "+gate
                 return False
             if i.action=="BUY":
                 if s["position"] or s["last_entry_start"]==start or s["armed_at"]>=start or cash<STAKE+THETA*STAKE:return False
@@ -201,14 +219,16 @@ class Engine:
         def send(db,s):
             u=s["unresolved"]
             if not u or u["token"]!=token:return None
-            if not ready(db,s):
-                s.update(unresolved=None,reason="Order expired or disarmed before submission");return None
+            gate=check(db,s,"before_submission")
+            if gate:
+                s.update(unresolved=None,reason="Order skipped before submission: "+gate);return None
             try:
                 a=time.time();r=self.venue.submit(i);b=time.time()
                 oid=r["id"]
                 if not isinstance(oid,str) or not oid:raise ValueError("Missing order ID")
                 u.update(venue_id=oid,ack_ms=round((b-a)*1000,2),submit_delay_ms=round((a-received)*1000,2))
                 s["last_ack_ms"]=u["ack_ms"]
+                if i.action=="BUY" and s.get("last_attempt"):s["last_attempt"].update(stage="venue_acknowledged",reason="acknowledged",ack_ms=u["ack_ms"])
                 try:u["terminal"]=synchronous_terminal(r,i,oid)
                 except Exception:pass
                 s["reason"]="Venue acknowledged; confirming actual fills";return dict(u)
@@ -323,6 +343,12 @@ class Engine:
                                     if self.get()["position"] or self.get()["unresolved"]:continue
                                     return
                                 diag["last_ask"]=asks[0][0]
+                                confirmation,gate=self.trial.confirm(start,t,side)
+                                diag["confirmation"]=confirmation
+                                if gate:
+                                    diag["reason"]=gate
+                                    if gate=="momentum_reversed":return
+                                    continue
                                 i=buy_order(asks,slug(start),side,long_up)
                                 if i and t<=start+ENTRY_DEADLINE:
                                     diag.update(reason="entry_dispatched",decision_ms=round((t-start)*1000,2),limit=i.limit,qty=i.qty)
@@ -353,6 +379,10 @@ class Engine:
             # Diagnostic write happens after entry path, never on the opening critical path.
             def record(db,s):
                 if s["epoch"]!=epoch:return
+                # Distinguish a dispatch from a confirmed exchange order.
+                a=s.get("last_attempt")
+                if a and a.get("start")==start:diag["attempt"]=a
+                diag["execution_reason"]=s["reason"] if entry_attempted else diag["reason"]
                 s["last_window"]=diag
                 if s["enabled"] and not entry_attempted and not s["position"] and not s["unresolved"]:
                     s["reason"]="Rollover skipped: "+diag["reason"]

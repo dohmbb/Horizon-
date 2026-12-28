@@ -1,5 +1,5 @@
 import unittest
-from horizon.momentum_forward import entry_fill,sell_fill,stop_floor,signal
+from horizon.momentum_forward import entry_fill,sell_fill,stop_floor,signal,confirm_entry
 class MomentumTest(unittest.TestCase):
     def test_ladder(self):
         for peak,expected in [(0,-1.5),(.99,-1.5),(1,.5),(1.49,.5),(1.5,1),(2,1.5),(2.9,2)]:
@@ -36,6 +36,20 @@ class MomentumTest(unittest.TestCase):
         d,reason=signal([(i,50000+(i-80)*.1) for i in range(80,101)],100)
         self.assertEqual(reason,"no_momentum")
         self.assertEqual(d["rejected_gate"],"minimum_move_bps")
+    def test_last_moment_confirmation(self):
+        samples=[(98.8,50000),(99.4,50001),(99.9,50002),(100.1,50003),(100.2,50004)]
+        self.assertIsNone(confirm_entry(samples,100,100.2,"Up")[1])
+        self.assertEqual(confirm_entry(samples,100,100.2,"Down")[1],"momentum_reversed")
+        # A final reversal arriving between decision and submission cancels the order.
+        samples.append((100.3,49998))
+        self.assertEqual(confirm_entry(samples,100,100.3,"Up")[1],"momentum_reversed")
+        self.assertIsNone(confirm_entry(samples,100,100.2,"Up")[1]) # no future tick
+        self.assertEqual(confirm_entry(samples,100,102.0,"Up")[1],"spot_confirmation_unavailable")
+        self.assertEqual(confirm_entry(samples[:3],100,100.05,"Up")[1],"spot_confirmation_unavailable")
+    def test_down_confirmation(self):
+        samples=[(98.8,50004),(99.4,50003),(99.9,50002),(100.1,50001),(100.2,50000)]
+        self.assertIsNone(confirm_entry(samples,100,100.2,"Down")[1])
+        self.assertEqual(confirm_entry(samples,100,100.2,"Up")[1],"momentum_reversed")
     def test_gap(self):
         self.assertEqual(signal([(79,50000),(99,50100)],100)[1],"spot_gap")
 if __name__=="__main__":unittest.main()

@@ -3,7 +3,7 @@ import datetime, json, math, os, queue, statistics, threading, time
 from collections import deque
 from dataclasses import dataclass
 
-VERSION="momentum-forward-v3"
+VERSION="momentum-forward-v4"
 STAKE=10.0
 INITIAL_STOP=-1.5
 LOOKBACK=20
@@ -13,6 +13,7 @@ MIN_PRICE=0.0
 MAX_PRICE=.65
 ENTRY_DEADLINE=3.0
 MAX_EVENT_AGE=1.0
+CONFIRM_LOOKBACK=1.0
 DURATION=72*3600
 THETA=.0695
 # For a test straddling a fee schedule change, stop before assuming an unverified rate.
@@ -84,6 +85,26 @@ def signal(samples,start):
     details["side"]="Up" if move>0 else "Down"
     return details,None
 
+def confirm_entry(samples,start,now,side):
+    """Causal entry gate: direction must still agree at the actual decision time."""
+    if side.upper() not in ("UP","DOWN") or now<start:return None,"invalid_confirmation"
+    # No future ticks. Require an actual post-rollover observation, recent spot,
+    # and a one-second reference that is part of the already-streaming history.
+    recent=[(t,p) for t,p in samples if start-3<=t<=now]
+    before=[(t,p) for t,p in recent if t<=start]
+    base=[(t,p) for t,p in recent if t<=now-CONFIRM_LOOKBACK]
+    if not recent or not before or not base:return None,"spot_confirmation_unavailable"
+    last=recent[-1];anchor=before[-1];short=base[-1]
+    if last[0]<start or now-last[0]>MAX_EVENT_AGE or start-anchor[0]>1.5 or now-CONFIRM_LOOKBACK-short[0]>1.5:
+        return None,"spot_confirmation_unavailable"
+    short_bps=(last[1]/short[1]-1)*10000
+    rollover_bps=(last[1]/anchor[1]-1)*10000
+    d={"short_bps":short_bps,"rollover_bps":rollover_bps,"spot_age_ms":round((now-last[0])*1000,2)}
+    direction=1 if side.upper()=="UP" else -1
+    if direction*short_bps<0 or direction*rollover_bps<0:return d,"momentum_reversed"
+    if direction*short_bps==0:return d,"momentum_unconfirmed"
+    return d,None
+
 def verify_metadata(m,start):
     from .feeds import epoch
     a=m["assetPriceTerms"];rule=str(m.get("description","")).lower()
@@ -120,7 +141,7 @@ def snapshot(url):
     for p in profits:equity+=p;peak=max(peak,equity);dd=max(dd,peak-equity)
     lat=[x["first_open_ms"] for x in windows if x.get("first_open_ms") is not None]
     entries=[x["entry_ms"] for x in windows if x.get("entry_ms") is not None]
-    return {"version":VERSION,"paper_only":True,"starting_balance":1000,"balance_realized":round(balance,2),"net_pnl":round(pnl,2),"closed_trades":n,"wins":sum(p>0 for p in profits),"losses":sum(p<0 for p in profits),"max_drawdown":round(dd,2),"windows":len(windows),"skips":{k:sum(x.get("reason")==k for x in windows) for k in sorted({x.get("reason") for x in windows if x.get("reason")})},"start":started,"end":started+DURATION,"heartbeat":heartbeat,"status":state.get("status") if state.get("status")=="complete" or time.time()-heartbeat<15 else "stale","feed":state,"first_open_median_ms":round(statistics.median(lat),1) if lat else None,"entry_median_ms":round(statistics.median(entries),1) if entries else None,"open_positions":[x for x in windows if x.get("status") in ("open","settlement_pending")],"recent_windows":windows[-30:],"parameters":{"lookback_s":LOOKBACK,"min_move_bps":MIN_BPS,"min_path_efficiency":MIN_EFF,"entry_price":[MIN_PRICE,MAX_PRICE],"entry_deadline_s":ENTRY_DEADLINE,"stake":STAKE,"initial_stop":INITIAL_STOP,"ladder_profit_start":1,"ladder_step":.5,"fee_coefficient":THETA,"rebates":False,"latency_model":"pre-open authenticated websocket ping RTT / 2, next received executable book; not verified order RTT","signal_feed":"Coinbase BTC-USD ticker (BRTI proxy)"}}
+    return {"version":VERSION,"paper_only":True,"starting_balance":1000,"balance_realized":round(balance,2),"net_pnl":round(pnl,2),"closed_trades":n,"wins":sum(p>0 for p in profits),"losses":sum(p<0 for p in profits),"max_drawdown":round(dd,2),"windows":len(windows),"skips":{k:sum(x.get("reason")==k for x in windows) for k in sorted({x.get("reason") for x in windows if x.get("reason")})},"start":started,"end":started+DURATION,"heartbeat":heartbeat,"status":state.get("status") if state.get("status")=="complete" or time.time()-heartbeat<15 else "stale","feed":state,"first_open_median_ms":round(statistics.median(lat),1) if lat else None,"entry_median_ms":round(statistics.median(entries),1) if entries else None,"open_positions":[x for x in windows if x.get("status") in ("open","settlement_pending")],"recent_windows":windows[-30:],"parameters":{"lookback_s":LOOKBACK,"min_move_bps":MIN_BPS,"min_path_efficiency":MIN_EFF,"confirmation_lookback_s":CONFIRM_LOOKBACK,"entry_price":[MIN_PRICE,MAX_PRICE],"entry_deadline_s":ENTRY_DEADLINE,"stake":STAKE,"initial_stop":INITIAL_STOP,"ladder_profit_start":1,"ladder_step":.5,"fee_coefficient":THETA,"rebates":False,"latency_model":"pre-open authenticated websocket ping RTT / 2, next received executable book; not verified order RTT","signal_feed":"Coinbase BTC-USD ticker (BRTI proxy)"}}
 
 class Trial:
     def __init__(self,db,started,url):
@@ -128,6 +149,8 @@ class Trial:
         self.pending=queue.Queue();self.stop=threading.Event();self.feed={"status":"warming_up","spot":"connecting","market":"waiting"};self.active=set();self.live=None
     def emit(self,row):
         self.pending.put(dict(row))
+    def confirm(self,start,now,side):
+        with self.lock:return confirm_entry(list(self.samples),start,now,side)
     def setfeed(self,**values):
         with self.lock:self.feed.update(values)
     def spot_worker(self):
@@ -226,6 +249,12 @@ class Trial:
                             if side=="Down":bids,asks=[(round(1-p,8),q) for p,q in asks],[(round(1-p,8),q) for p,q in bids]
                             if not bids or not asks or bids[0][0]>=asks[0][0]:continue
                             if not position:
+                                confirmation,gate=self.confirm(start,received,side)
+                                row["entry_confirmation"]=confirmation
+                                if gate:
+                                    row["reason"]=gate;due=0.
+                                    if gate=="momentum_reversed":row["status"]="skipped";return
+                                    continue
                                 candidate=entry_fill(asks)
                                 if not due:
                                     if not candidate:
