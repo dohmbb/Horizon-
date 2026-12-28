@@ -65,7 +65,7 @@ class Venue:
         limit=Decimal(str(intent.limit)).quantize(Decimal(".01"),rounding=ROUND_CEILING if action=="SELL" else ROUND_FLOOR)
         if not 0<limit<1:raise ValueError("Invalid order limit")
         yes=limit if intent.yes_side else 1-limit
-        return self.request("POST","/v1/orders",{"marketSlug":intent.market_slug,"intent":"ORDER_INTENT_"+action+("_LONG" if intent.yes_side else "_SHORT"),"type":"ORDER_TYPE_LIMIT","price":{"value":str(yes),"currency":"USD"},"quantity":intent.qty,"tif":"TIME_IN_FORCE_IMMEDIATE_OR_CANCEL","synchronousExecution":True,"maxBlockTime":"2","manualOrderIndicator":"MANUAL_ORDER_INDICATOR_AUTOMATIC"})
+        return self.request("POST","/v1/orders",{"marketSlug":intent.market_slug,"intent":"ORDER_INTENT_"+action+("_LONG" if intent.yes_side else "_SHORT"),"type":"ORDER_TYPE_LIMIT","price":{"value":str(yes),"currency":"USD"},"quantity":intent.qty,"tif":"TIME_IN_FORCE_FILL_OR_KILL" if getattr(intent,"full_fill_only",False) else "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL","synchronousExecution":True,"maxBlockTime":"2","manualOrderIndicator":"MANUAL_ORDER_INDICATOR_AUTOMATIC"})
     def order(self,order_id,version=1):
         if version not in (1,2):raise ValueError("Unsupported lookup version")
         return self.request("GET",f"/v{version}/order/"+order_id)["order"]
@@ -74,13 +74,16 @@ def terminal(order,intent,order_id):
     if order.get("id")!=order_id or order.get("marketSlug")!=intent.market_slug:raise ValueError("Order identity mismatch")
     if order.get("state") not in TERMINAL:return None
     q=number(order["cumQuantity"])
-    if q!=int(q) or not 0<=q<=intent.qty:raise ValueError("Invalid fill quantity")
+    # Fractional executions can occur even when the requested quantity is whole.
+    # Preserve the exchange-reported amount for Momentum's actual ledger only.
+    if not 0<=q<=intent.qty:raise ValueError("Fill quantity exceeds order or is negative")
+    if q!=int(q) and not getattr(intent,"accept_fractional_fills",False):raise ValueError("Invalid fill quantity")
     if order.get("state")=="ORDER_STATE_FILLED" and q!=intent.qty:raise ValueError("Inconsistent filled state")
     if q==0:return dict(qty=0,gross=0.,fee=0.)
     p=number(order["avgPx"]);p=p if intent.yes_side else 1-p
     fee=number(order["commissionNotionalTotalCollected"])
     if not 0<p<1 or (p<intent.limit-1e-8 if getattr(intent,"action","BUY")=="SELL" else p>intent.limit+1e-8) or fee<0:raise ValueError("Invalid fill prices")
-    return dict(qty=int(q),gross=q*p,fee=fee)
+    return dict(qty=int(q) if q==int(q) else q,gross=q*p,fee=fee)
 
 
 

@@ -95,6 +95,10 @@ class Order:
     action:str
     @property
     def yes_side(self):return (self.side=="UP")==self.long_up
+    @property
+    def accept_fractional_fills(self):return True
+    @property
+    def full_fill_only(self):return self.action=="BUY"
 
 def buy_order(asks,market,side,long_up):
     plan=entry_plan(asks)
@@ -255,7 +259,7 @@ class Engine:
                     if result is not None:break
                     errors.append(f"v{version}: nonterminal order")
                 except Exception as ex:
-                    known=("Order identity mismatch","Invalid fill quantity","Inconsistent filled state","Invalid fill prices","Invalid number","Nonfinite value")
+                    known=("Order identity mismatch","Invalid fill quantity","Fill quantity exceeds order or is negative","Inconsistent filled state","Invalid fill prices","Invalid number","Nonfinite value")
                     note=str(ex) if type(ex) is ValueError and str(ex) in known else safe_failure(ex)
                     errors.append(f"v{version}: "+note)
             if result is None:
@@ -274,7 +278,7 @@ class Engine:
                 p=s["position"]
                 if not p or p["slug"]!=i.market_slug or q>p["qty"]:
                     s.update(enabled=False,reason="Inconsistent actual sell; reconcile at venue");return
-                p["qty"]-=q;p["proceeds"]+=gross-f
+                p["qty"]=max(0.,round(p["qty"]-q,10));p["proceeds"]+=gross-f
                 if p["qty"]==0:
                     s["realized"]+=p["proceeds"]-p["cost"];s["closed"]+=1;s["position"]=None
             s["unresolved"]=None

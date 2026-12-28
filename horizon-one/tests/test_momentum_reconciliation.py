@@ -34,6 +34,27 @@ class ReconcileLookupTests(unittest.TestCase):
         self.assertIsNone(state["unresolved"]);self.assertEqual(state["entries"],0)
         self.assertFalse(state["enabled"])
         engine.venue.submit.assert_not_called()
+    def test_fractional_partial_is_preserved_for_reconciliation(self):
+        engine,state,u=self.setup_engine()
+        engine.venue.order.return_value={"id":"oid","marketSlug":"market","state":"ORDER_STATE_CANCELED","cumQuantity":"0.12","avgPx":{"value":.50},"commissionNotionalTotalCollected":{"value":.01}}
+        engine.recover(u)
+        self.assertEqual(state["position"]["qty"],.12)
+        self.assertAlmostEqual(state["position"]["cost"],.07)
+        self.assertIsNone(state["unresolved"]);self.assertFalse(state["enabled"])
+        engine.venue.submit.assert_not_called()
+    def test_overfill_keeps_lock(self):
+        engine,state,u=self.setup_engine()
+        engine.venue.order.return_value={"id":"oid","marketSlug":"market","state":"ORDER_STATE_FILLED","cumQuantity":"21","avgPx":{"value":.50},"commissionNotionalTotalCollected":{"value":.01}}
+        engine.recover(u)
+        self.assertIsNotNone(state["unresolved"])
+        self.assertIn("exceeds order",state["reason"])
+    def test_buy_is_fill_or_kill_sell_remains_ioc(self):
+        v=Venue();v.request=Mock(return_value={"id":"mock"})
+        v.submit(Order("market","UP",True,20,.50,"BUY"))
+        self.assertEqual(v.request.call_args.args[2]["tif"],"TIME_IN_FORCE_FILL_OR_KILL")
+        self.assertEqual(v.request.call_args.args[2]["quantity"],20)
+        v.submit(Order("market","UP",True,20,.50,"SELL"))
+        self.assertEqual(v.request.call_args.args[2]["tif"],"TIME_IN_FORCE_IMMEDIATE_OR_CANCEL")
     def test_versions_read_only(self):
         v=Venue();v.request=Mock(return_value={"order":{}})
         v.order("oid",2);v.request.assert_called_once_with("GET","/v2/order/oid")
