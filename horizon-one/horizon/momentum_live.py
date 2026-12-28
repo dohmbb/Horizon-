@@ -33,7 +33,7 @@ def public(s,configured):
             "execution_available":bool(configured and healthy and not s["unresolved"] and not s["position"] and s.get("spot_ready")),
             "position_open":bool(s["position"]),"unresolved":bool(s["unresolved"]),"reason":s["reason"] if healthy else "Live worker unavailable; no new orders",
             "entries":s["entries"],"closed":s["closed"],"last_ack_ms":s["last_ack_ms"],"last_fill_ms":s.get("last_fill_ms"),
-            "expires_at":s["expires_at"],"strategy":"Momentum Carryover","stake":STAKE,"max_entry_price":MAX_PRICE,"last_window":s.get("last_window"),"last_attempt":s.get("last_attempt"),"realized_pnl":round(s["realized"],2)}
+            "expires_at":s["expires_at"],"strategy":"Momentum Carryover","stake":STAKE,"min_entry_price":MIN_PRICE,"max_entry_price":MAX_PRICE,"last_window":s.get("last_window"),"last_attempt":s.get("last_attempt"),"realized_pnl":round(s["realized"],2)}
 
 def read(url):
     c=Control("",url)
@@ -187,7 +187,10 @@ class Engine:
             now=time.time()
             if not 0<=now-s["heartbeat"]<=5:return "heartbeat_stale"
             if now>=s["expires_at"] or now>=start+300:return "session_expired"
-            if i.action=="BUY" and now>start+ENTRY_DEADLINE:return "opening_deadline_expired"
+            if i.action=="BUY":
+                if not math.isfinite(i.limit) or not MIN_PRICE<=i.limit<=MAX_PRICE:return "entry_price_outside_band"
+                if type(i.qty) is not int or i.qty!=math.floor((STAKE+1e-9)/i.limit) or i.qty*i.limit>STAKE+1e-9:return "entry_notional_invalid"
+                if now>start+ENTRY_DEADLINE:return "opening_deadline_expired"
             if now-received>MAX_EVENT_AGE or not -.25<=now-x<=MAX_EVENT_AGE:return "opening_quote_stale"
             return None
         def check(db,s,stage):

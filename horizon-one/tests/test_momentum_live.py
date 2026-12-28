@@ -11,6 +11,9 @@ class LivePlannerTests(unittest.TestCase):
             self.assertLessEqual(i.qty*i.limit,10.000001)
             self.assertTrue(i.yes_side)
         self.assertIsNone(buy_order([(.66,100)],"test","Up",True))
+        for side in ("Up","Down"):
+            self.assertIsNone(buy_order([(.07,1000)],"test",side,True))
+            self.assertIsNone(buy_order([(.07,1),(.50,100)],"test",side,True))
         self.assertIsNotNone(buy_order([(.65,15)],"test","Up",True))
         self.assertEqual(buy_order([(.6499,100)],"test","Up",True).limit,.65)
         self.assertIsNone(buy_order([(.55,1)],"test","Up",True))
@@ -51,6 +54,20 @@ class LivePlannerTests(unittest.TestCase):
         engine.recover.assert_called_once()
         self.assertEqual(s["last_attempt"]["stage"],"venue_acknowledged")
         self.assertEqual(engine.trial.confirm.call_count,2)
+    def test_invalid_price_or_notional_never_submitted(self):
+        for order,reason in [(Order("market","UP",True,142,.07,"BUY"),"entry_price_outside_band"),
+                             (Order("market","UP",True,10,.50,"BUY"),"entry_notional_invalid"),
+                             (Order("market","UP",True,21,.50,"BUY"),"entry_notional_invalid")]:
+            engine=Engine.__new__(Engine)
+            engine.control=Mock();engine.control.configured.return_value=True
+            engine.venue=Mock();engine.trial=Mock();engine.trial.stop.is_set.return_value=False
+            now=time.time();s=blank();s.update(enabled=True,epoch=7,heartbeat=now,expires_at=now+60,armed_at=now-60)
+            engine.tx=lambda fn:fn(None,s)
+            with patch("horizon.momentum_live.legacy_idle",return_value=True):
+                engine.submit(order,now-.1,7,now,now,50)
+            engine.venue.submit.assert_not_called()
+            self.assertIn(reason,s["reason"])
+            self.assertIsNone(s["unresolved"])
     def test_sell_only_actual_inventory(self):
         p=dict(slug="test",side="DOWN",long_up=True,qty=18)
         i=sell_order([(.45,3),(.44,6)],p)

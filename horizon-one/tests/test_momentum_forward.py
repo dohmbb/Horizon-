@@ -12,6 +12,16 @@ class MomentumTest(unittest.TestCase):
         q,c,f=entry_fill([(.52,100)])
         self.assertEqual(q,19);self.assertLessEqual(c,10);self.assertGreater(f,0)
         self.assertIsNotNone(entry_fill([(.49,100)]))
+        self.assertIsNotNone(entry_fill([(.40,100)]))
+        for asks in [[(.07,1000)],[(.399,100)],[(.07,1),(.50,100)],[(.50,100),(.07,1)]]:
+            self.assertIsNone(entry_fill(asks))
+        q,c,f=entry_fill([(.40,100)])
+        self.assertEqual(q,25);self.assertAlmostEqual(c,10.)
+        for cents in range(40,66):
+            q,c,f=entry_fill([(cents/100,1000)])
+            self.assertGreaterEqual(c,9.35-1e-9)
+            self.assertLessEqual(c,10.000001)
+        self.assertIsNone(entry_fill([(.40,11),(.65,100)])) # inadequate displayed notional
     def test_partial_exit(self):
         net,gross,fee,remaining=sell_fill([(.55,5)],20)
         self.assertEqual(remaining,15);self.assertLess(net,gross)

@@ -3,13 +3,13 @@ import datetime, json, math, os, queue, statistics, threading, time
 from collections import deque
 from dataclasses import dataclass
 
-VERSION="momentum-forward-v4"
+VERSION="momentum-forward-v5"
 STAKE=10.0
 INITIAL_STOP=-1.5
 LOOKBACK=20
 MIN_BPS=1.0
 MIN_EFF=.10
-MIN_PRICE=0.0
+MIN_PRICE=.40
 MAX_PRICE=.65
 ENTRY_DEADLINE=3.0
 MAX_EVENT_AGE=1.0
@@ -27,11 +27,14 @@ def fee(q,p):
 
 def entry_plan(asks):
     # Same whole-contract, max-$10 limit sizing for paper and live.
-    # Take the first executable book; never pay above the ceiling.
-    valid=[(p,n) for p,n in asks if math.isfinite(p) and math.isfinite(n) and 0<p<=MAX_PRICE+1e-9 and n>=1]
-    valid.sort()
+    # Reject an out-of-band best ask, rather than skipping cheaper levels:
+    # a marketable buy limit could otherwise execute against those levels.
+    if not asks:return None
+    quotes=sorted((p,n) for p,n in asks if math.isfinite(p) and math.isfinite(n) and 0<p<1 and n>0)
+    if not quotes or not MIN_PRICE-1e-9<=quotes[0][0]<=MAX_PRICE+1e-9:return None
+    valid=[(p,n) for p,n in quotes if MIN_PRICE-1e-9<=p<=MAX_PRICE+1e-9 and n>=1]
     for limit in sorted({math.ceil(p*100-1e-9)/100 for p,_ in valid}):
-        if not 0<limit<=MAX_PRICE:continue
+        if not MIN_PRICE<=limit<=MAX_PRICE:continue
         qty=math.floor((STAKE+1e-9)/limit)
         remaining=qty;cost=fees=0.
         for p,n in valid:
@@ -39,7 +42,9 @@ def entry_plan(asks):
             q=min(remaining,math.floor(n+1e-9))
             cost+=q*p;fees+=fee(q,p);remaining-=q
             if remaining==0:break
-        if qty>0 and remaining==0:return qty,limit,cost,fees
+        # Require approximately $10 notional in the displayed book, not merely
+        # $10 at the order limit. Whole shares can leave less than one share unspent.
+        if qty>0 and remaining==0 and STAKE-MAX_PRICE-1e-9<=cost<=STAKE+1e-9:return qty,limit,cost,fees
     return None
 
 def entry_fill(asks):
@@ -48,8 +53,11 @@ def entry_fill(asks):
 
 def entry_rejection(asks):
     if not asks:return "opening_book_empty"
-    if asks[0][0]>MAX_PRICE+1e-9:return "opening_above_65c"
-    return "insufficient_depth_under_65c"
+    best=min((p for p,n in asks if math.isfinite(p) and math.isfinite(n) and 0<p<1 and n>0),default=None)
+    if best is None:return "opening_book_empty"
+    if best<MIN_PRICE-1e-9:return "opening_below_40c"
+    if best>MAX_PRICE+1e-9:return "opening_above_65c"
+    return "insufficient_depth_for_10_dollar_entry"
 
 def sell_fill(bids,qty):
     remaining=qty;net=0.;gross=0.;fees=0.
