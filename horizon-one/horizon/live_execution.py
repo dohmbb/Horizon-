@@ -34,7 +34,7 @@ class Venue:
     def request(self,method,path,body=None):
         if method=="POST" and (path!="/v1/orders" or self.env.get("POLYMARKET_LIVE_TRADING")!="1"):
             raise ValueError("Live execution interlock disabled")
-        if method!="POST" and (method!="GET" or not (path in (BALANCES,"/v1/portfolio/positions","/v1/orders/open") or re.fullmatch(r"/v1/order/[A-Za-z0-9_-]+",path))):
+        if method!="POST" and (method!="GET" or not (path in (BALANCES,"/v1/portfolio/positions","/v1/orders/open") or re.fullmatch(r"/v[12]/order/[A-Za-z0-9_-]+",path))):
             raise ValueError("Unexpected endpoint")
         headers=auth_headers(self.env.get("POLYMARKET_US_KEY_ID",""),self.env.get("POLYMARKET_US_SECRET_KEY",""),method,path)
         req=Request(HOST+path,data=json.dumps(body).encode() if body is not None else None,headers=headers,method=method)
@@ -66,8 +66,9 @@ class Venue:
         if not 0<limit<1:raise ValueError("Invalid order limit")
         yes=limit if intent.yes_side else 1-limit
         return self.request("POST","/v1/orders",{"marketSlug":intent.market_slug,"intent":"ORDER_INTENT_"+action+("_LONG" if intent.yes_side else "_SHORT"),"type":"ORDER_TYPE_LIMIT","price":{"value":str(yes),"currency":"USD"},"quantity":intent.qty,"tif":"TIME_IN_FORCE_IMMEDIATE_OR_CANCEL","synchronousExecution":True,"maxBlockTime":"2","manualOrderIndicator":"MANUAL_ORDER_INDICATOR_AUTOMATIC"})
-    def order(self,order_id):
-        return self.request("GET","/v1/order/"+order_id)["order"]
+    def order(self,order_id,version=1):
+        if version not in (1,2):raise ValueError("Unsupported lookup version")
+        return self.request("GET",f"/v{version}/order/"+order_id)["order"]
 
 def terminal(order,intent,order_id):
     if order.get("id")!=order_id or order.get("marketSlug")!=intent.market_slug:raise ValueError("Order identity mismatch")

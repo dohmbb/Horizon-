@@ -246,9 +246,24 @@ class Engine:
         if not oid:return
         result=u.get("terminal")
         if result is None:
-            try:result=terminal(self.venue.order(oid),i,oid)
-            except Exception:return
-        if result is None:return
+            # Both endpoints are authenticated read-only order snapshots. Never
+            # retry the order POST or assume no fill when a lookup fails.
+            errors=[]
+            for version in (1,2):
+                try:
+                    result=terminal(self.venue.order(oid,version),i,oid)
+                    if result is not None:break
+                    errors.append(f"v{version}: nonterminal order")
+                except Exception as ex:
+                    known=("Order identity mismatch","Invalid fill quantity","Inconsistent filled state","Invalid fill prices","Invalid number","Nonfinite value")
+                    note=str(ex) if type(ex) is ValueError and str(ex) in known else safe_failure(ex)
+                    errors.append(f"v{version}: "+note)
+            if result is None:
+                def pending(db,s):
+                    if s.get("unresolved") and s["unresolved"]["token"]==u["token"]:
+                        s["reason"]="Reconciling acknowledged order: "+"; ".join(errors)
+                self.tx(pending)
+                return
         def finish(db,s):
             if not s["unresolved"] or s["unresolved"]["token"]!=u["token"]:return
             q=result["qty"];gross=result["gross"];f=result["fee"]
