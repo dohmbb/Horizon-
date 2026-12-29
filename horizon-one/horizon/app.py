@@ -261,7 +261,18 @@ def serve(path,port,postgres_url=None):
         def do_GET(self):
             url=urlsplit(self.path)
             if url.path=="/":
-                data=Path(__file__).with_name("luxury.html").read_bytes();ctype="text/html"
+                data=Path(__file__).with_name("duo.html" if os.getenv("HORIZON_DUO_ONLY","0")=="1" else "luxury.html").read_bytes();ctype="text/html"
+            elif url.path=="/api/horizon/duo" and os.getenv("HORIZON_DUO_ONLY","0")=="1":
+                from . import duo
+                from .luxury import dashboard_snapshot
+                now=time.time();request_start=time.monotonic()
+                try:after=int(parse_qs(url.query).get("after",["-1"])[0])
+                except ValueError:after=-1
+                view=duo.latest(now,after=after if after>=0 else None)
+                if view is None:view=dashboard_snapshot(postgres_url).get("duo",{})
+                now=time.time();ov=view.get("overlay",{});fresh=0<=now-ov.get("at",0)<=1 and 0<=now-ov.get("market_event",0)<=8 and 0<=now-ov.get("spot_event",0)<=2 and ov.get("start",0)<=now<ov.get("end",0)
+                if not fresh:view={**view,"overlay":{**ov,"up":None,"down":None,"status":"Waiting for fresh verified market data"}}
+                data=json.dumps({**view,"server_time":now,"server_processing_ms":(time.monotonic()-request_start)*1000},allow_nan=False,separators=(",",":")).encode();ctype="application/json"
             elif url.path in ("/legacy","/legacy.html"):
                 data=Path(__file__).with_name("dashboard.html").read_bytes();ctype="text/html"
             elif url.path=="/momentum":
@@ -348,6 +359,8 @@ def serve(path,port,postgres_url=None):
         def do_POST(self):
             # Authenticated owner control; order submission is isolated in the leader worker.
             route=urlsplit(self.path).path
+            if os.getenv("HORIZON_DUO_ONLY","0")=="1":
+                self.send_error(403,"Duo is paper-only during validation");return
             if route not in ("/api/horizon/live-control","/api/horizon/momentum-live"):
                 self.send_error(404);return
             origin=self.headers.get("Origin","")
@@ -426,18 +439,19 @@ def main():
         # The old /legacy terminal must never gate startup of the active
         # Luxury dashboard. Its fail-closed watchdog is scoped to its own process.
         if mode=="auto":
-            if os.getenv("HORIZON_ENABLE_LEGACY","0")=="1":
+            if os.getenv("HORIZON_DUO_ONLY","0")!="1" and os.getenv("HORIZON_ENABLE_LEGACY","0")=="1":
                 threading.Thread(target=supervise_legacy,args=(a.db,pg),daemon=True,name="legacy-supervisor").start()
-            if os.getenv("HORIZON_ENABLE_RESEARCH15","0")=="1":
+            if os.getenv("HORIZON_DUO_ONLY","0")!="1" and os.getenv("HORIZON_ENABLE_RESEARCH15","0")=="1":
                 from .research15 import worker as research_worker
                 threading.Thread(target=research_worker,args=(a.db,pg),daemon=True,name="research15-paper").start()
             from .luxury import worker as luxury_worker
             threading.Thread(target=luxury_worker,args=(a.db,pg),daemon=True,name="luxury-paper").start()
-            if pg:
+            if pg and os.getenv("HORIZON_DUO_ONLY","0")!="1":
                 from .momentum_forward import worker as momentum_worker
                 threading.Thread(target=momentum_worker,args=(pg,),daemon=True,name="momentum-forward-paper").start()
         serve(a.db,a.port,pg)
 if __name__=="__main__":main()
+
 
 
 

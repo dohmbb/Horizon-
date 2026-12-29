@@ -1,0 +1,281 @@
+"""Experimental $50 paper strategies, independent BTC probability and observed-depth execution.
+No authenticated API, contract prices excluded from probability inputs.
+"""
+from collections import deque
+from dataclasses import asdict
+from statistics import median, NormalDist
+import math, time, copy, threading
+
+NAMES=("Quant","Profit Scalper")
+BANKROLL=50.
+MIN_GROSS=10.
+MAX_SPEND=12.50
+MAX_AGE=2.
+CDF=NormalDist().cdf
+
+def account():
+    return dict(cash=BANKROLL, realized=0.,fees=0.,positions=[],trades=[],wins=0,losses=0,
+                reason="Waiting for fresh 15-minute market",peak=BANKROLL,equity=BANKROLL,
+                pending=None,last_entry={}, history=[])
+
+def state(s):
+    return s.setdefault("duo",dict(models={n:account() for n in NAMES},overlay={},series=[],evaluation={},scores={},version="duo-experimental-v1"))
+
+def fresh(book,now):
+    return book is not None and book.exchange_ts is not None and 0<=now-book.exchange_ts<=MAX_AGE and book.fresh(now,MAX_AGE)
+
+class Estimator:
+    """Independent spot-only causal estimator; not empirically calibrated."""
+    def __init__(self):
+        self.rows=deque(maxlen=600)
+        self.last_events={}
+    def observe(self,spots,now):
+        active={name:b for name,b in spots.items() if name!="Polymarket US" and fresh(b,now)}
+        if len(active)<2:return None
+        events={name:b.exchange_ts for name,b in active.items()}
+        if any(t<self.last_events.get(k,0) for k,t in events.items()):return None
+        price=median([b.mid for b in active.values()])
+        imbalance=median([b.imbalance for b in active.values()])
+        dispersion=max(abs(b.mid-price) for b in active.values())
+        if events!=self.last_events:
+            # Timestamp observations at actual receipt; never backdate into the settlement average.
+            if not self.rows or int(now)>int(self.rows[-1][0]):self.rows.append((now,price))
+            self.last_events=events
+        return price,imbalance,dispersion,len(active),min(events.values())
+    def forecast(self,c,spots,now):
+        r=self.observe(spots,now)
+        blank=dict(status="Waiting for two fresh spot books",up=None,down=None,at=now,
+                   slug=c.slug,start=c.start,end=c.end,strike=c.strike,method="Uncalibrated spot proxy; official BRTI average not directly observed")
+        if not r or not c.start<=now<c.end:return blank
+        price,imbalance,dispersion,count,spot_event=r
+        blank.update(spot=price,difference=price-c.strike,venues=count,imbalance=imbalance)
+        rows=[(t,p) for t,p in self.rows if now-180<=t<=now]
+        moves=[((p-q),t-u) for (u,q),(t,p) in zip(rows,rows[1:]) if 0<t-u<=3]
+        short=[(t,p) for t,p in rows if now-20<=t<=now]
+        if len(moves)<30 or len(short)<12:
+            blank["status"]="Warming up spot volatility and momentum";return blank
+        sig=max(price*.000025,math.sqrt(sum(d*d for d,dt in moves)/sum(dt for d,dt in moves)))
+        momentum=(price-short[0][1])/max(1,now-short[0][0])
+        # Shrink noisy drift; imbalance affects a bounded short-horizon move.
+        drift=max(-sig*.3,min(sig*.3,momentum*.2+imbalance*sig*.15))
+        future=[];past=[]
+        for t in range(int(c.end)-60,int(c.end)):
+            if t>now:future.append(t-now)
+            else:
+                sample=next((p for u,p in reversed(rows) if u<=t and t-u<=1),None)
+                if sample is None:
+                    blank["status"]="Missing samples in final settlement averaging interval";return blank
+                past.append(sample)
+        mean=(sum(past)+sum(price+drift*min(t,20) for t in future))/60
+        n=len(future)
+        variance=sig*sig*sum((2*(n-i)-1)*t for i,t in enumerate(future))/3600
+        # Proxy/model error floor remains even if spot path is known.
+        uncertainty=math.sqrt(variance+max(price*.00015,dispersion)**2)
+        baseline=(sum(past)+sum(price for _ in future))/60
+        baseline_up=max(.01,min(.99,CDF((baseline-c.strike+.005)/uncertainty)))
+        prob=max(.01,min(.99,CDF((mean-c.strike+.005)/uncertainty)))
+        return dict(blank,status="Experimental estimate",up=prob,down=1-prob,volatility=sig,
+                    momentum=momentum,forecast_mean=mean,uncertainty=uncertainty,
+                    proxy_samples=len(past),spot=price,baseline_up=baseline_up,spot_event=spot_event)
+
+def complete(v,p,payout,fee,now,reason,events=None,name=None,qty=None):
+    qty=p["qty"] if qty is None else qty
+    if not 0<qty<=p["qty"]:raise ValueError("Invalid close quantity")
+    cost=p["cost"]*qty/p["qty"];entry_fee=p["fee"]*qty/p["qty"]
+    net=payout-cost;v["cash"]+=payout;v["realized"]+=net;v["fees"]+=fee
+    trade=dict(p,qty=qty,cost=cost,fee=entry_fee,net=net,payout=payout,closed=now,reason=reason,exit_fee=fee)
+    v["trades"].append(trade)
+    if events is not None:events.append((f'duo:{name}:{p["contract"]["slug"]}:{p["at"]}:{now}:{qty}',trade))
+    v["trades"]=v["trades"][-100:];v["history"].append([now,v["realized"]])
+    v["history"]=v["history"][-500:]
+    p["qty"]-=qty;p["cost"]-=cost;p["fee"]-=entry_fee;p["closed_net"]=p.get("closed_net",0)+net
+    if not p["qty"]:
+        v["wins"]+=int(p["closed_net"]>0);v["losses"]+=int(p["closed_net"]<0)
+        v["positions"].remove(p);v["equity"]=v["cash"];v["peak"]=max(v["peak"],v["cash"])
+
+def arrival_quote(intent,b,history,now):
+    candidates=[q for q in (*history,b) if q.source=="stream" and q.exchange_ts is not None
+                and intent["arrival"]<=q.exchange_ts<=min(now,intent["arrival"]+2)
+                and q.received<=now and q.exchange_ts>intent["event"] and q.valid()]
+    return min(candidates,key=lambda q:q.exchange_ts,default=None)
+
+def resolve(s,c,outcome,now,events=None):
+    if outcome not in (0,1) or now<c.end:raise ValueError("Invalid official outcome")
+    d=state(s)
+    record=d.setdefault("evaluation",{}).pop(c.slug,None)
+    if record:
+        for horizon,p in record["samples"].items():
+            sc=d.setdefault("scores",{}).setdefault(horizon,dict(n=0,brier_sum=0.,correct=0))
+            sc["n"]+=1;sc["brier_sum"]+=(p-outcome)**2;sc["correct"]+=int((p>=.5)==bool(outcome))
+            base=record.get("baseline",{}).get(horizon)
+            if base is not None:
+                sc["baseline_n"]=sc.get("baseline_n",0)+1;sc["baseline_brier_sum"]=sc.get("baseline_brier_sum",0.)+(base-outcome)**2
+                sc["paired_brier_sum"]=sc.get("paired_brier_sum",0.)+(p-outcome)**2
+    for name,v in d["models"].items():
+        if (v.get("pending") or {}).get("slug")==c.slug:
+            v["pending"]=None;v["unobservable"]=v.get("unobservable",0)+1
+        for p in list(v["positions"]):
+            if p["contract"]["slug"]==c.slug:
+                complete(v,p,p["qty"]*int((p["side"]=="UP")==bool(outcome)),0,now,"Official settlement",events,name)
+
+def tick(s,c,b,overlay,now,events=None,latency=None,history=()):
+    """First fresh quote creates an intent; later quote confirms it.
+    Orders are paper, displayed-depth simulations, not real exchange fills.
+    """
+    from .model import sweep_details
+    from .luxury_quote_policy import theta_at
+    from dataclasses import asdict
+    d=state(s);d["overlay"]=overlay
+    if overlay.get("up") is not None:
+        records=d.setdefault("evaluation",{})
+        if c.slug in records or len(records)<128:
+            rec=records.setdefault(c.slug,dict(contract=asdict(c),samples={}))
+            for seconds in (300,180,60,15):
+                if seconds-5<c.end-now<=seconds:
+                    rec["samples"].setdefault(str(seconds),overlay["up"])
+                    if overlay.get("baseline_up") is not None:rec.setdefault("baseline",{}).setdefault(str(seconds),overlay["baseline_up"])
+
+    if overlay.get("spot") is not None:
+        point=[int(now),overlay["spot"],overlay.get("up")]
+        series=d["series"]
+        if series and series[-1][0]<c.start:series.clear()
+        if not series or point[0]>=series[-1][0]+5:series.append(point)
+        d["series"]=series[-181:]
+    for name,v in d["models"].items():
+        p=v["positions"][0] if v["positions"] else None
+        if p:
+            if p["contract"]["slug"]!=c.slug or not fresh(b,now) or b.source!="stream":
+                v["reason"]="Holding; awaiting fresh quote or official settlement";continue
+            sb=b if p["side"]=="UP" else b.opposite()
+            exit_order=p.get("exit_order")
+            if exit_order:
+                quote=arrival_quote(exit_order,b,history,now)
+                if quote is None:
+                    if now-exit_order["arrival"]>2:
+                        p.pop("exit_order");v["unobservable"]=v.get("unobservable",0)+1
+                    v["reason"]="Waiting for observable exit arrival";continue
+                p.pop("exit_order")
+                ex=quote if p["side"]=="UP" else quote.opposite()
+                q,g,fee,_=sweep_details(ex.bids,exit_order["qty"],theta_at(exit_order["arrival"]),participation=1.,limit=exit_order["limit"],side="SELL")
+                if q:
+                    complete(v,p,g-fee,fee,now,exit_order["reason"],events,name,qty=q)
+                    v["reason"]="Projected exit full" if q==exit_order["qty"] else "Projected exit partial"
+                else:v["reason"]="Projected exit missed; position retained"
+                continue
+            q,g,fee,legs=sweep_details(sb.bids,p["qty"],theta_at(now),participation=1.,side="SELL")
+            if q!=p["qty"]:v["reason"]="Insufficient full exit depth";continue
+            net=g-fee-p["cost"];v["equity"]=v["cash"]+g-fee
+            v["peak"]=max(v["peak"],v["equity"])
+            delay=(latency or {}).get("arrival_p50_ms")
+            if name=="Profit Scalper" and b.exchange_ts>p["event"] and delay is not None and 0<=delay<=1500:
+                if net>=1.25 or (net<=-1.00 and now-p["at"]>=2) or c.end-now<=12 or now-p["at"]>=60:
+                    p["exit_order"]=dict(qty=q,limit=legs[-1]["price"],event=b.exchange_ts,at=now,arrival=now+delay/1000,
+                                         reason="Scalp profit" if net>=1.25 else "Scalp risk/time exit")
+                    v["reason"]="Projected scalp exit in flight";continue
+            v["reason"]="Holding paper position";continue
+        v["equity"]=v["cash"];v["peak"]=max(v["peak"],v["equity"])
+        if not v.get("pending") and (not fresh(b,now) or b.source!="stream" or overlay.get("up") is None or c.end-now<75):
+            v["reason"]="No fresh independent estimate / entry window closed";continue
+        if not v.get("pending") and (v["cash"]<MIN_GROSS+1 or v["cash"]<v["peak"]-15 or c.slug in v["last_entry"]):
+            v["pending"]=None;v["reason"]="Bankroll/risk limit or already entered this window";continue
+        old=v["pending"]
+        if old:
+            if old["slug"]!=c.slug or now-old["at"]>3:
+                v["pending"]=None;v["reason"]="Order arrival evidence expired";v["unobservable"]=v.get("unobservable",0)+1;continue
+            if now<old["arrival"]:continue
+            quote=arrival_quote(old,b,history,now)
+            if quote is None:continue
+            v["pending"]=None;side=old["side"];sb=quote if side=="UP" else quote.opposite()
+            q,g,fee,_=sweep_details(sb.asks,old["qty"],theta_at(old["arrival"]),participation=1.,limit=old["limit"],side="BUY")
+            if q and g+fee<=min(v["cash"],MAX_SPEND)+1e-9:
+                v["cash"]-=g+fee;v["fees"]+=fee
+                v["positions"].append(dict(contract=asdict(c),side=side,qty=q,cost=g+fee,fee=fee,price=g/q,at=now,event=quote.exchange_ts,prob=old["prob"],requested_qty=old["qty"],order_at=old["at"],estimated_arrival=old["arrival"],execution="projected post-arrival L2"))
+                v["last_entry"]={c.slug:now};v["reason"]="Projected full fill" if q==old["qty"] else "Projected partial fill"
+                key="full" if q==old["qty"] else "partial";v[key]=v.get(key,0)+1
+            else:v["reason"]="Projected IOC missed";v["missed"]=v.get("missed",0)+1
+            continue
+        delay=(latency or {}).get("arrival_p50_ms")
+        if delay is None or not 0<=delay<=1500:
+            v["reason"]="Waiting for measured market transport latency";continue
+        options=[]
+        for side,prob,sb in (("UP",overlay["up"],b),("DOWN",overlay["down"],b.opposite())):
+            ask=sb.asks[0][0];spread=ask-sb.bids[0][0];cost=ask+theta_at(now)*ask*(1-ask)
+            directional=overlay["momentum"]*(1 if side=="UP" else -1)
+            pressure=overlay["imbalance"]*(1 if side=="UP" else -1)
+            roundtrip=theta_at(now)*2*ask*(1-ask)+spread
+            if spread>.04+1e-9 or prob-cost<.08 or not .10<=ask<=.90:continue
+            if name=="Profit Scalper" and not(directional>overlay["volatility"]*.12 and pressure>.10 and prob-ask>=roundtrip+.10):continue
+            qty=math.ceil(MIN_GROSS/ask-1e-9)
+            # Order size follows the requested $10 minimum, not maximum spend.
+            if qty>math.floor(sb.asks[0][1]*.10):continue
+            q,g,fee,_=sweep_details(sb.asks,qty,theta_at(now),participation=1.,limit=ask,side="BUY")
+            if q==qty and g+fee<=min(v["cash"],MAX_SPEND)+1e-9 and g>=MIN_GROSS-1e-9:
+                options.append((prob-(g+fee)/q,side,prob,ask,qty))
+        if not options:v["reason"]="No qualifying net edge / executable $10 depth";continue
+        _,side,prob,limit,qty=max(options)
+        v["pending"]=dict(slug=c.slug,side=side,event=b.exchange_ts,at=now,limit=limit,qty=qty,prob=prob,arrival=now+delay/1000)
+        v["attempts"]=v.get("attempts",0)+1;v["reason"]="Projected IOC in flight"
+
+# Fast independent reader: shares existing feed connections, never accesses DB.
+_lock=threading.Condition()
+_latest=None
+_seq=0
+def publish(s,committed=False):
+    global _latest
+    with _lock:
+        d=state(s)
+        if _latest is None:_latest={"overlay":{},"series":[]}
+        if committed:
+            _latest.update(models=copy.deepcopy(d["models"]),scores=copy.deepcopy(d.get("scores",{})))
+        _lock.notify_all()
+
+def latest(now,after=None):
+    with _lock:
+        if after is not None:_lock.wait_for(lambda:_seq>after,timeout=1.)
+        if _latest is None:return None
+        view={"overlay":copy.deepcopy(_latest.get("overlay",{})),"series":copy.deepcopy(_latest.get("series",[])),
+              "sequence":_seq,"models":{},"scores":copy.deepcopy(_latest.get("scores",{}))}
+        for name,v in _latest.get("models",{}).items():
+            view["models"][name]={k:copy.deepcopy(v.get(k)) for k in ("cash","equity","realized","fees","wins","losses","reason","positions","attempts","full","partial","missed","unobservable")}
+            view["models"][name]["trades"]=copy.deepcopy(v.get("trades",[])[-4:])
+        return view
+
+class FastOverlay:
+    def __init__(self,spot_stream,market_stream,clock=time.time):
+        self.spot_stream=spot_stream;self.market_stream=market_stream;self.clock=clock
+        self.estimator=Estimator();self.stop_event=threading.Event()
+        self.series=[];self.slug=None;self.thread=threading.Thread(target=self.run,daemon=True,name="duo-fast-overlay")
+    def step(self):
+        now=self.clock()
+        spots,_=self.spot_stream.snapshot()
+        with self.market_stream.lock:c=self.market_stream.contract
+        if not c or not c.start<=now<c.end:
+            self.estimator.observe(spots,now);self.series=[];self.slug=None
+            return dict(status="Awaiting verified 15-minute market",at=now,up=None,down=None)
+        b,_=self.market_stream.snapshot(c)
+        ov=self.estimator.forecast(c,spots,now)
+        if not b or b.source!="stream" or b.exchange_ts is None or not 0<=now-b.exchange_ts<=8 or not b.fresh(now,8):
+            ov.update(up=None,down=None,status="Waiting for verified streamed market")
+        else:
+            ov.update(market_event=b.exchange_ts,market_source=b.source)
+            if not fresh(b,now) and ov.get("up") is not None:
+                ov["status"]="Spot estimate current; venue quote aged, bots paused"
+        if self.slug!=c.slug:self.series=[];self.slug=c.slug
+        if ov.get("spot") is not None:
+            point=[int(now),ov["spot"],ov.get("up")]
+            if not self.series or point[0]>self.series[-1][0]:self.series.append(point)
+            self.series=self.series[-901:]
+        return ov
+    def run(self):
+        global _latest,_seq
+        while not self.stop_event.is_set():
+            try:ov=self.step()
+            except Exception:ov=dict(status="Overlay feed unavailable",at=self.clock(),up=None,down=None)
+            with _lock:
+                if _latest is None:_latest={}
+                _seq+=1;series=self.series[::5]
+                if self.series and series[-1]!=self.series[-1]:series.append(self.series[-1])
+                _latest.update(overlay=ov,series=series);_lock.notify_all()
+            self.stop_event.wait(.10)
+    def start(self):self.thread.start()
+    def stop(self):self.stop_event.set();self.thread.join(timeout=2)

@@ -889,13 +889,19 @@ def run(store):
         db=Postgres(store.pg,initialize=False,schema="horizon_six") if store.pg else sqlite3.connect(store.path+".luxury",timeout=2,isolation_level=None)
         try:return bool(db.execute("SELECT 1 FROM "+LEASE_TABLE+" WHERE id=1 AND owner=? AND expires>"+store.db_now,(store.owner,)).fetchone())
         finally:db.close()
-    runner=Runner(Control(store.path,store.pg),leader=live_leader)
+    import os
+    from . import duo
+    duo_only=os.getenv("HORIZON_DUO_ONLY","0")=="1"
+    runner=None if duo_only else Runner(Control(store.path,store.pg),leader=live_leader)
     s=store.load();s["worker_role"]="leader";s["last_tick"]=0;s["status"]="Starting verified market feeds";s.pop("worker_error",None);publish(s);features=Features()
     wake=threading.Event();spots=SpotStreams(wake);latency_calibration=luxury_latency.Calibration()
     streams={h:MarketStream(wake) for h in (900,3600)}
     recovery={h:FeedRecovery(streams[h],spots,wake,market_only=(h==900)) for h in streams}
     contracts={h:None for h in streams};due={h:0 for h in streams};missing_since={h:None for h in streams};lookups={};resolutions={};retry={};last_saved=0.;discovery_errors={}
-    runner.start()
+    if runner:runner.start()
+    fast_overlay=duo.FastOverlay(spots,streams[900]) if duo_only else None
+    if fast_overlay:
+        duo.publish(s,committed=True);fast_overlay.start()
     maintenance=luxury_retention.Maintenance(store.pg,snapshot) if store.pg else None
     try:
         with ThreadPoolExecutor(max_workers=2) as pool, ThreadPoolExecutor(max_workers=2) as short_discovery, ThreadPoolExecutor(max_workers=2) as hour_discovery:
@@ -956,9 +962,26 @@ def run(store):
                         # fresh-entry confirmation still requires its own later exchange event.
                         f={**features.rows[c.slug][-1],"reused_event":True}
                         markets.append((c,b,f))
+                duo_changed=False
+                if duo_only:
+                    before_duo=[(v["cash"],len(v["positions"]),repr(v.get("pending")),repr([p.get("exit_order") for p in v["positions"]])) for v in duo.state(s)["models"].values()]
+                    current=contracts[900];dbk=books.get(current.slug) if current else None
+                    view=duo.latest(now) or {};overlay=view.get("overlay",{})
+                    timing=latency_calibration.estimate(now,streams[900].latency_snapshot())
+                    now=time.time()
+                    if current and dbk and current.start<=now<current.end:
+                        if overlay.get("slug")!=current.slug or not 0<=now-overlay.get("at",0)<=.5 or not duo.fresh(dbk,now):
+                            overlay=dict(status="Waiting for fresh matching forecast",at=now,up=None,down=None)
+                        duo.tick(s,current,dbk,overlay,now,closed,latency=timing,history=streams[900].audit_snapshot(current))
+                    else:
+                        duo.state(s)["overlay"]=dict(status="Awaiting verified 15-minute market",at=now,up=None,down=None)
+                    duo_changed=before_duo!=[(v["cash"],len(v["positions"]),repr(v.get("pending")),repr([p.get("exit_order") for p in v["positions"]])) for v in duo.state(s)["models"].values()]
                 for h in list(s["markets"]):
                     if s["markets"][h]["slug"] not in books:s["markets"].pop(h)
                 held={p["contract"]["slug"]:Contract(**p["contract"]) for v in list(s["engines"].values())+luxury_forward.accounts(s) for p in v["positions"]}
+                if duo_only:
+                    held.update({p["contract"]["slug"]:Contract(**p["contract"]) for v in duo.state(s)["models"].values() for p in v["positions"]})
+                    held.update({slug:Contract(**r["contract"]) for slug,r in duo.state(s).get("evaluation",{}).items()})
                 # Bounded shadow outcomes never affect account cash or actual order decisions.
                 for v in s["engines"].values():
                     for item in v.get("missed_limit_shadow",{}).values():
@@ -970,6 +993,7 @@ def run(store):
                         try:
                             outcome=future.result();resolve(s,held[slug],outcome,now,closed)
                             luxury_forward.resolve(s,held[slug],outcome,now,closed);retry.pop(slug,None)
+                            if duo_only:duo.resolve(s,held[slug],outcome,now,closed)
                         except Exception as ex:retry[slug]=now+15;errors["settlement "+slug]=type(ex).__name__
                 for slug,c in held.items():
                     if now>=c.end and slug not in resolutions and now>=retry.get(slug,0) and len(resolutions)<2:
@@ -980,9 +1004,13 @@ def run(store):
                 audit_history={c.slug:streams[h].audit_snapshot(c) for h,c in contracts.items() if c}
                 s["runner_latency"]=timing
                 before_copy=luxury_match.before(s)
-                tick(s,markets,books,now,closed,calibration=timing,audit_history=audit_history)
-                copies=paper_entries(s,before_copy,books,now)+paper_exits(closed,books,now)
-                luxury_forward.tick(s,markets,books,now,closed)
+                if duo_only:
+                    _strategy_tick(s,markets,books,now,closed,retired_models=frozenset(s["engines"]))
+                    copies=[]
+                else:
+                    tick(s,markets,books,now,closed,calibration=timing,audit_history=audit_history)
+                    copies=paper_entries(s,before_copy,books,now)+paper_exits(closed,books,now)
+                    luxury_forward.tick(s,markets,books,now,closed)
                 s["last_tick"]=now;s["feeds"]=errors;s["status"]="Receiving verified market data" if books else "Waiting for verified market data"
                 active={c.slug for c in contracts.values() if c}
                 for slug in set(features.rows)-active:
@@ -996,7 +1024,7 @@ def run(store):
                 # Only persistence is bounded: decision transitions, risk changes,
                 # first-minute quotes and closures commit immediately; quote-only
                 # mark/counter churn gets a one-second durable heartbeat.
-                decision=prior_decision!=luxury_retention.decision_signature(s)
+                decision=duo_changed or prior_decision!=luxury_retention.decision_signature(s)
                 trade=prior_trade!=luxury_retention.trade_signature(s) or bool(closed)
                 risk=prior_risk!=luxury_retention.decision_signature(s,True)
                 # Avoid building/deep-copying full historical payloads on discarded
@@ -1007,16 +1035,18 @@ def run(store):
                     for c,b,f,src in observations if decision or trade or f.get("minute_event")==b.exchange_ts
                 ],decision,trade)
                 if not observations and not closed and not decision and not risk and not copies and now-last_saved<1:
-                    runner.offer(markets,books,now)
-                    wake.wait(1.);continue
+                    if runner:runner.offer(markets,books,now)
+                    wake.wait(.10 if duo_only else 1.);continue
                 store.save(s,observations,closed)
-                runner.offer(markets,books,now,copies)
+                if duo_only:duo.publish(s,committed=True)
+                if runner:runner.offer(markets,books,now,copies)
                 last_saved=now;publish(s)
                 # Event-driven wake; no unconditional 250ms execution sleep.
-                wake.wait(1.)
+                wake.wait(.10 if duo_only else 1.)
     finally:
         if maintenance:maintenance.stop()
-        runner.shutdown()
+        if fast_overlay:fast_overlay.stop()
+        if runner:runner.shutdown()
         for source in [*recovery.values(),*streams.values(),spots]:
             source.stop()
         # Bound shutdown across all sources; never keep a full duplicate set
@@ -1092,5 +1122,6 @@ def worker(path,pg,sleep=time.sleep):
                     return
     finally:
         store.close()
+
 
 
