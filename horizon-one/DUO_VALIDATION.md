@@ -44,3 +44,22 @@ latency is not the new overlay latency.
 
 Focused test: cd horizon-one && python -m unittest discover -s tests -p test_duo.py -v
 Full suite: cd horizon-one && python -m unittest discover -s tests
+
+## Opening prediction and movement risk
+The dedicated fast reader records the first valid independent UP/DOWN settlement
+forecast in the first 15 seconds of a verified 15-minute window. That side and
+initial probability remain fixed. A separate live conditional probability for
+that SAME side is taken from the latest independently estimated settlement
+probabilities. No guess is manufactured for an unobserved opening or for a
+window already underway when the feature starts. Observed openings lacking a
+usable forecast count as missed and are excluded from the correct/incorrect
+denominator. Predictions do not create orders, spend paper cash, or produce P&L.
+The committed ledger retains unresolved opening picks, cumulative head-to-head
+wins/losses and missed openings, and recent resolved picks. Outcomes are scored
+exactly once against official settlement. Win rate is directional accuracy,
+not a profitability claim.
+
+The risk meter divides a model-based excursion probability (0–1) into a 0–10
+scale. The excursion is either direction by 0.05% of the current spot proxy
+during the next 60 seconds or time remaining, whichever is shorter. The
+Brownian volatility proxy is experimental and not an empirical frequency.

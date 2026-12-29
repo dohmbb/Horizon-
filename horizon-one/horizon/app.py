@@ -271,7 +271,7 @@ def serve(path,port,postgres_url=None):
                 view=duo.latest(now,after=after if after>=0 else None)
                 if view is None:view=dashboard_snapshot(postgres_url).get("duo",{})
                 now=time.time();ov=view.get("overlay",{});fresh=0<=now-ov.get("at",0)<=1 and 0<=now-ov.get("market_event",0)<=8 and 0<=now-ov.get("spot_event",0)<=2 and ov.get("start",0)<=now<ov.get("end",0)
-                if not fresh:view={**view,"overlay":{**ov,"up":None,"down":None,"status":"Waiting for fresh verified market data"}}
+                if not fresh:view={**view,"overlay":{**ov,"up":None,"down":None,"risk":None,"status":"Waiting for fresh verified market data"}}
                 data=json.dumps({**view,"server_time":now,"server_processing_ms":(time.monotonic()-request_start)*1000},allow_nan=False,separators=(",",":")).encode();ctype="application/json"
             elif url.path in ("/legacy","/legacy.html"):
                 data=Path(__file__).with_name("dashboard.html").read_bytes();ctype="text/html"

@@ -11,6 +11,7 @@ BANKROLL=50.
 MIN_GROSS=10.
 MAX_SPEND=12.50
 MAX_AGE=2.
+OPEN_SECONDS=15.
 CDF=NormalDist().cdf
 
 def account():
@@ -20,6 +21,63 @@ def account():
 
 def state(s):
     return s.setdefault("duo",dict(models={n:account() for n in NAMES},overlay={},series=[],evaluation={},scores={},version="duo-experimental-v1"))
+
+def opening_state(d):
+    return d.setdefault("opening",dict(wins=0,losses=0,missed=0,pending={},recent=[],last_window=None,latest=None))
+
+def opening_capture(records,c,ov,now):
+    """Lock first valid forecast within opening window; never backfill or use price quotes."""
+    start=int(now//900)*900
+    for key in list(records):
+        r=records[key]
+        if r["status"]=="waiting" and now>=r["start"]+OPEN_SECONDS:
+            r["status"]="missed"
+    key=str(start)
+    if 0<=now-start<OPEN_SECONDS and key not in records:
+        records[key]=dict(start=start,status="waiting")
+    r=records.get(key)
+    if not r or r["status"]!="waiting" or not c or c.start!=start:return
+    prob=ov.get("up")
+    if (not isinstance(prob,(float,int)) or not 0<=prob<=1 or ov.get("slug")!=c.slug
+            or not 0<=now-ov.get("spot_event",-1)<=MAX_AGE
+            or not c.start<=ov.get("market_event",-1)<=now
+            or now-ov["market_event"]>MAX_AGE):return
+    side="UP" if prob>=.5 else "DOWN"
+    r.update(status="locked",slug=c.slug,contract=asdict(c),at=now,seconds=now-start,
+             side=side,initial_probability=prob if side=="UP" else 1-prob,initial_up=prob)
+
+def ingest_openings(s,records):
+    o=opening_state(state(s));changed=False
+    for r in sorted(records,key=lambda x:x["start"]):
+        if r["status"] not in ("locked","missed") or (o["last_window"] is not None and r["start"]<=o["last_window"]):continue
+        r=copy.deepcopy(r);o["last_window"]=r["start"];o["latest"]=r;changed=True
+        if r["status"]=="missed":o["missed"]+=1
+        else:o["pending"][r["slug"]]=r
+    return changed
+
+def resolve_opening(d,c,outcome,now):
+    o=opening_state(d);r=o["pending"].pop(c.slug,None)
+    if r is None:return
+    won=(r["side"]=="UP")==bool(outcome);o["wins"]+=int(won);o["losses"]+=int(not won)
+    r={**r,"status":"won" if won else "lost","outcome":"UP" if outcome else "DOWN","resolved_at":now}
+    o["recent"]=(o["recent"]+[r])[-20:]
+    if o["latest"] and o["latest"].get("slug")==c.slug:o["latest"]=r
+
+def risk_meter(price,sigma,remaining):
+    """Brownian two-sided barrier-excursion proxy; 0–10 scales estimated risk.
+    The threshold is 0.05% of current BTC in the next 60s or until close.
+    This is an uncalibrated model, not an observed frequency."""
+    span=min(60.,max(0.,remaining));threshold=price*.0005
+    if price<=0 or sigma<=0 or span<=0:return dict(score=0.,threshold=threshold,horizon=span)
+    z=threshold/(sigma*math.sqrt(span))
+    if z>=3:
+        # Rare excursions: overlap of upper/lower hits negligible; union bound.
+        hit=min(1.,4*CDF(-z))
+    else:
+        v=math.pi**2/(8*z*z)
+        survival=4/math.pi*sum((-1)**k*math.exp(-(2*k+1)**2*v)/(2*k+1) for k in range(24))
+        hit=max(0.,min(1.,1-survival))
+    return dict(score=10*hit,threshold=threshold,horizon=span)
 
 def fresh(book,now):
     return book is not None and book.exchange_ts is not None and 0<=now-book.exchange_ts<=MAX_AGE and book.fresh(now,MAX_AGE)
@@ -48,7 +106,7 @@ class Estimator:
                    slug=c.slug,start=c.start,end=c.end,strike=c.strike,method="Uncalibrated spot proxy; official BRTI average not directly observed")
         if not r or not c.start<=now<c.end:return blank
         price,imbalance,dispersion,count,spot_event=r
-        blank.update(spot=price,difference=price-c.strike,venues=count,imbalance=imbalance)
+        blank.update(spot=price,difference=price-c.strike,venues=count,imbalance=imbalance,spot_event=spot_event)
         rows=[(t,p) for t,p in self.rows if now-180<=t<=now]
         moves=[((p-q),t-u) for (u,q),(t,p) in zip(rows,rows[1:]) if 0<t-u<=3]
         short=[(t,p) for t,p in rows if now-20<=t<=now]
@@ -56,6 +114,7 @@ class Estimator:
             blank["status"]="Warming up spot volatility and momentum";return blank
         sig=max(price*.000025,math.sqrt(sum(d*d for d,dt in moves)/sum(dt for d,dt in moves)))
         momentum=(price-short[0][1])/max(1,now-short[0][0])
+        blank.update(volatility=sig,momentum=momentum,risk=risk_meter(price,sig,c.end-now))
         # Shrink noisy drift; imbalance affects a bounded short-horizon move.
         drift=max(-sig*.3,min(sig*.3,momentum*.2+imbalance*sig*.15))
         future=[];past=[]
@@ -76,7 +135,7 @@ class Estimator:
         prob=max(.01,min(.99,CDF((mean-c.strike+.005)/uncertainty)))
         return dict(blank,status="Experimental estimate",up=prob,down=1-prob,volatility=sig,
                     momentum=momentum,forecast_mean=mean,uncertainty=uncertainty,
-                    proxy_samples=len(past),spot=price,baseline_up=baseline_up,spot_event=spot_event)
+                    proxy_samples=len(past),spot=price,baseline_up=baseline_up,spot_event=spot_event,risk=risk_meter(price,sig,c.end-now))
 
 def complete(v,p,payout,fee,now,reason,events=None,name=None,qty=None):
     qty=p["qty"] if qty is None else qty
@@ -102,6 +161,7 @@ def arrival_quote(intent,b,history,now):
 def resolve(s,c,outcome,now,events=None):
     if outcome not in (0,1) or now<c.end:raise ValueError("Invalid official outcome")
     d=state(s)
+    resolve_opening(d,c,outcome,now)
     record=d.setdefault("evaluation",{}).pop(c.slug,None)
     if record:
         for horizon,p in record["samples"].items():
@@ -226,7 +286,7 @@ def publish(s,committed=False):
         d=state(s)
         if _latest is None:_latest={"overlay":{},"series":[]}
         if committed:
-            _latest.update(models=copy.deepcopy(d["models"]),scores=copy.deepcopy(d.get("scores",{})))
+            _latest.update(models=copy.deepcopy(d["models"]),scores=copy.deepcopy(d.get("scores",{})),opening=copy.deepcopy(opening_state(d)))
         _lock.notify_all()
 
 def latest(now,after=None):
@@ -234,7 +294,7 @@ def latest(now,after=None):
         if after is not None:_lock.wait_for(lambda:_seq>after,timeout=1.)
         if _latest is None:return None
         view={"overlay":copy.deepcopy(_latest.get("overlay",{})),"series":copy.deepcopy(_latest.get("series",[])),
-              "sequence":_seq,"models":{},"scores":copy.deepcopy(_latest.get("scores",{}))}
+              "sequence":_seq,"models":{},"scores":copy.deepcopy(_latest.get("scores",{})),"opening":copy.deepcopy(_latest.get("opening",{})),"opening_live":copy.deepcopy(_latest.get("opening_live"))}
         for name,v in _latest.get("models",{}).items():
             view["models"][name]={k:copy.deepcopy(v.get(k)) for k in ("cash","equity","realized","fees","wins","losses","reason","positions","attempts","full","partial","missed","unobservable")}
             view["models"][name]["trades"]=copy.deepcopy(v.get("trades",[])[-4:])
@@ -244,14 +304,21 @@ class FastOverlay:
     def __init__(self,spot_stream,market_stream,clock=time.time):
         self.spot_stream=spot_stream;self.market_stream=market_stream;self.clock=clock
         self.estimator=Estimator();self.stop_event=threading.Event()
-        self.series=[];self.slug=None;self.thread=threading.Thread(target=self.run,daemon=True,name="duo-fast-overlay")
+        self.series=[];self.slug=None;self.openings={};self.opening_lock=threading.Lock();self.thread=threading.Thread(target=self.run,daemon=True,name="duo-fast-overlay")
+    def capture_opening(self,c,ov,now):
+        with self.opening_lock:
+            opening_capture(self.openings,c,ov,now)
+            for k in sorted(self.openings,key=int)[:-8]:self.openings.pop(k,None)
+    def opening_records(self):
+        with self.opening_lock:return copy.deepcopy(list(self.openings.values()))
     def step(self):
         now=self.clock()
         spots,_=self.spot_stream.snapshot()
         with self.market_stream.lock:c=self.market_stream.contract
         if not c or not c.start<=now<c.end:
             self.estimator.observe(spots,now);self.series=[];self.slug=None
-            return dict(status="Awaiting verified 15-minute market",at=now,up=None,down=None)
+            ov=dict(status="Awaiting verified 15-minute market",at=now,up=None,down=None)
+            self.capture_opening(None,ov,now);return ov
         b,_=self.market_stream.snapshot(c)
         ov=self.estimator.forecast(c,spots,now)
         if not b or b.source!="stream" or b.exchange_ts is None or not 0<=now-b.exchange_ts<=8 or not b.fresh(now,8):
@@ -265,6 +332,7 @@ class FastOverlay:
             point=[int(now),ov["spot"],ov.get("up")]
             if not self.series or point[0]>self.series[-1][0]:self.series.append(point)
             self.series=self.series[-901:]
+        self.capture_opening(c,ov,now)
         return ov
     def run(self):
         global _latest,_seq
@@ -275,7 +343,8 @@ class FastOverlay:
                 if _latest is None:_latest={}
                 _seq+=1;series=self.series[::5]
                 if self.series and series[-1]!=self.series[-1]:series.append(self.series[-1])
-                _latest.update(overlay=ov,series=series);_lock.notify_all()
+                opening_live=next((r for r in self.opening_records() if r["start"]==int(self.clock()//900)*900),None)
+                _latest.update(overlay=ov,series=series,opening_live=opening_live);_lock.notify_all()
             self.stop_event.wait(.10)
     def start(self):self.thread.start()
     def stop(self):self.stop_event.set();self.thread.join(timeout=2)

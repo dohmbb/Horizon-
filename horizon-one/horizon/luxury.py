@@ -964,6 +964,7 @@ def run(store):
                         markets.append((c,b,f))
                 duo_changed=False
                 if duo_only:
+                    opening_changed=duo.ingest_openings(s,fast_overlay.opening_records())
                     before_duo=[(v["cash"],len(v["positions"]),repr(v.get("pending")),repr([p.get("exit_order") for p in v["positions"]])) for v in duo.state(s)["models"].values()]
                     current=contracts[900];dbk=books.get(current.slug) if current else None
                     view=duo.latest(now) or {};overlay=view.get("overlay",{})
@@ -975,13 +976,14 @@ def run(store):
                         duo.tick(s,current,dbk,overlay,now,closed,latency=timing,history=streams[900].audit_snapshot(current))
                     else:
                         duo.state(s)["overlay"]=dict(status="Awaiting verified 15-minute market",at=now,up=None,down=None)
-                    duo_changed=before_duo!=[(v["cash"],len(v["positions"]),repr(v.get("pending")),repr([p.get("exit_order") for p in v["positions"]])) for v in duo.state(s)["models"].values()]
+                    duo_changed=opening_changed or before_duo!=[(v["cash"],len(v["positions"]),repr(v.get("pending")),repr([p.get("exit_order") for p in v["positions"]])) for v in duo.state(s)["models"].values()]
                 for h in list(s["markets"]):
                     if s["markets"][h]["slug"] not in books:s["markets"].pop(h)
                 held={p["contract"]["slug"]:Contract(**p["contract"]) for v in list(s["engines"].values())+luxury_forward.accounts(s) for p in v["positions"]}
                 if duo_only:
                     held.update({p["contract"]["slug"]:Contract(**p["contract"]) for v in duo.state(s)["models"].values() for p in v["positions"]})
                     held.update({slug:Contract(**r["contract"]) for slug,r in duo.state(s).get("evaluation",{}).items()})
+                    held.update({slug:Contract(**r["contract"]) for slug,r in duo.opening_state(duo.state(s))["pending"].items()})
                 # Bounded shadow outcomes never affect account cash or actual order decisions.
                 for v in s["engines"].values():
                     for item in v.get("missed_limit_shadow",{}).values():

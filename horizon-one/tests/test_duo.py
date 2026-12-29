@@ -1,5 +1,5 @@
 import unittest
-from horizon.duo import Estimator, state, tick, resolve, fresh, FastOverlay, arrival_quote
+from horizon.duo import Estimator, state, tick, resolve, fresh, FastOverlay, arrival_quote, opening_capture, ingest_openings, opening_state, risk_meter
 from horizon.feeds import Book, Contract
 
 def book(now,bid=100,ask=101,source="stream",depth=1000):
@@ -113,4 +113,41 @@ class DuoTests(unittest.TestCase):
         self.assertIsNone(ov["up"])
         clock[0]=900;ov=fast.step()
         self.assertIsNone(ov["up"]);self.assertEqual(fast.series,[])
+    def opening_overlay(self,up,now,slug="test"):
+        return dict(up=up,down=1-up,slug=slug,market_event=now,spot_event=now)
+    def test_opening_guess_locked_once_and_scored_not_traded(self):
+        s={};records={};opening_capture(records,self.c,self.opening_overlay(.62,4),4)
+        opening_capture(records,self.c,self.opening_overlay(.20,9),9)
+        self.assertEqual(records["0"]["side"],"UP")
+        self.assertEqual(records["0"]["initial_probability"],.62)
+        self.assertTrue(ingest_openings(s,records.values()))
+        self.assertFalse(ingest_openings(s,records.values()))
+        self.assertEqual(opening_state(state(s))["wins"],0)
+        self.assertTrue(all(v["cash"]==50 for v in state(s)["models"].values()))
+        resolve(s,self.c,1,901)
+        o=opening_state(state(s));self.assertEqual((o["wins"],o["losses"]),(1,0))
+        self.assertEqual(o["recent"][-1]["status"],"won")
+        resolve(s,self.c,1,902)
+        self.assertEqual(o["wins"],1)
+    def test_opening_missed_not_backfilled_and_no_midwindow_start(self):
+        records={};opening_capture(records,None,{},2)
+        opening_capture(records,self.c,self.opening_overlay(.90,16),16)
+        self.assertEqual(records["0"]["status"],"missed")
+        s={};ingest_openings(s,records.values());self.assertEqual(opening_state(state(s))["missed"],1)
+        records={};opening_capture(records,self.c,self.opening_overlay(.90,100),100)
+        self.assertEqual(records,{})
+    def test_opening_uses_fresh_current_window_and_down_loss(self):
+        records={};ov=self.opening_overlay(.40,2);ov["market_event"]=-1
+        opening_capture(records,self.c,ov,2)
+        self.assertEqual(records["0"]["status"],"waiting")
+        opening_capture(records,self.c,self.opening_overlay(.40,11),11)
+        self.assertEqual(records["0"]["side"],"DOWN")
+        s={};ingest_openings(s,records.values());resolve(s,self.c,1,901)
+        self.assertEqual(opening_state(state(s))["losses"],1)
+    def test_large_movement_risk_bounded_and_monotonic(self):
+        a=risk_meter(50000,.1,60);b=risk_meter(50000,2,60);c=risk_meter(50000,10,60)
+        self.assertEqual(a["threshold"],25)
+        self.assertTrue(0<=a["score"]<b["score"]<c["score"]<=10)
+        self.assertLess(risk_meter(50000,2,5)["score"],b["score"])
+        self.assertEqual(risk_meter(50000,2,0)["score"],0)
 if __name__=="__main__":unittest.main()
