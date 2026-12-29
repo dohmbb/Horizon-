@@ -23,6 +23,19 @@ class DuoTests(unittest.TestCase):
         spots["Polymarket US"]=book(t,.8,.9)
         self.assertEqual(b["up"],e.forecast(self.c,spots,t)["up"])
         self.assertIsNone(e.forecast(self.c,spots,t+5)["up"])
+    def test_forecast_stabilizes_a_spot_shock_and_resets_on_rollover(self):
+        e=Estimator();c=Contract("first",0,900,50000.,True)
+        for t in range(100,170):
+            a=e.forecast(c,{"A":book(t,49999,50001),"B":book(t,49999,50001)},t)
+        shock=e.forecast(c,{"A":book(170,50079,50081),"B":book(170,50079,50081)},170)
+        self.assertGreater(shock["raw_up"],shock["up"])
+        self.assertLessEqual(abs(shock["up"]-a["up"]),.025+1e-9)
+        self.assertAlmostEqual(shock["up"]+shock["down"],1.)
+        repeat=e.forecast(c,{"A":book(170,50079,50081),"B":book(170,50079,50081)},170)
+        self.assertEqual(shock["up"],repeat["up"])
+        new=Contract("second",0,900,50000.,True)
+        out=e.forecast(new,{"A":book(171,50079,50081),"B":book(171,50079,50081)},171)
+        self.assertAlmostEqual(out["up"],.5+.7*(out["raw_up"]-.5))
     def test_last_minute_missing_proxy_samples(self):
         e=Estimator()
         for t in range(850,890):

@@ -91,6 +91,7 @@ class Estimator:
     def __init__(self):
         self.rows=deque(maxlen=3700)
         self.last_events={}
+        self.filtered=None
     def observe(self,spots,now):
         active={name:b for name,b in spots.items() if name!="Polymarket US" and fresh(b,now)}
         if len(active)<2:return None
@@ -107,7 +108,7 @@ class Estimator:
     def forecast(self,c,spots,now):
         r=self.observe(spots,now)
         blank=dict(status="Waiting for two fresh spot books",up=None,down=None,at=now,
-                   slug=c.slug,start=c.start,end=c.end,strike=c.strike,method="Uncalibrated spot proxy; official BRTI average not directly observed")
+                   slug=c.slug,start=c.start,end=c.end,strike=c.strike,method="Stabilized uncalibrated spot proxy; official BRTI average not directly observed")
         if not r or not c.start<=now<c.end:return blank
         price,imbalance,dispersion,count,spot_event=r
         blank.update(spot=price,difference=price-c.strike,venues=count,imbalance=imbalance,spot_event=spot_event)
@@ -119,8 +120,11 @@ class Estimator:
         sig=max(price*.000025,math.sqrt(sum(d*d for d,dt in moves)/sum(dt for d,dt in moves)))
         momentum=(price-short[0][1])/max(1,now-short[0][0])
         blank.update(volatility=sig,momentum=momentum,risk=risk_meter(price,sig,c.end-now))
-        # Shrink noisy drift; imbalance affects a bounded short-horizon move.
-        drift=max(-sig*.3,min(sig*.3,momentum*.2+imbalance*sig*.15))
+        # Blend short and longer spot moves. Avoid projecting a brief
+        # reversal or pressure spike as if it persists to settlement.
+        long=[(t,p) for t,p in rows if now-60<=t<=now]
+        long_momentum=(price-long[0][1])/max(1,now-long[0][0])
+        drift=max(-sig*.20,min(sig*.20,momentum*.06+long_momentum*.14+imbalance*sig*.05))
         future=[];past=[]
         for t in range(int(c.end)-60,int(c.end)):
             if t>now:future.append(t-now)
@@ -133,11 +137,26 @@ class Estimator:
         n=len(future)
         variance=sig*sig*sum((2*(n-i)-1)*t for i,t in enumerate(future))/3600
         # Proxy/model error floor remains even if spot path is known.
-        uncertainty=math.sqrt(variance+max(price*.00015,dispersion)**2)
+        uncertainty=math.sqrt(variance+max(price*.00025,dispersion)**2)
         baseline=(sum(past)+sum(price for _ in future))/60
         baseline_up=max(.01,min(.99,CDF((baseline-c.strike+.005)/uncertainty)))
-        prob=max(.01,min(.99,CDF((mean-c.strike+.005)/uncertainty)))
-        return dict(blank,status="Experimental estimate",up=prob,down=1-prob,volatility=sig,
+        raw=max(.01,min(.99,CDF((mean-c.strike+.005)/uncertainty)))
+        remaining=c.end-now
+        # Conservative shrinkage is a prior, not a calibrated win rate.
+        # Reduce shrinkage and lag near settlement, where the known average matters.
+        weight=.70+.22*max(0.,1-remaining/180)
+        target=.5+weight*(raw-.5)
+        last=self.filtered
+        if last and last[0]==c.slug and 0<=now-last[1]<=15:
+            dt=now-last[1]
+            half_life=2.+6.*min(1.,remaining/120.)
+            alpha=1-math.exp(-math.log(2)*dt/half_life)
+            rate=.025+.055*max(0.,1-remaining/60.)
+            change=max(-rate*dt,min(rate*dt,alpha*(target-last[2])))
+            prob=last[2]+change
+        else:prob=target
+        self.filtered=(c.slug,now,prob)
+        return dict(blank,status="Stabilized experimental estimate",up=prob,down=1-prob,raw_up=raw,forecast_version="conservative-v2",volatility=sig,
                     momentum=momentum,forecast_mean=mean,uncertainty=uncertainty,
                     proxy_samples=len(past),spot=price,baseline_up=baseline_up,spot_event=spot_event,risk=risk_meter(price,sig,c.end-now))
 
@@ -198,8 +217,9 @@ def tick(s,c,b,overlay,now,events=None,latency=None,history=()):
             rec=records.setdefault(c.slug,dict(contract=asdict(c),samples={}))
             for seconds in (300,180,60,15):
                 if seconds-5<c.end-now<=seconds:
-                    rec["samples"].setdefault(str(seconds),overlay["up"])
-                    if overlay.get("baseline_up") is not None:rec.setdefault("baseline",{}).setdefault(str(seconds),overlay["baseline_up"])
+                    key=str(seconds)+("-v2" if overlay.get("forecast_version")=="conservative-v2" else "")
+                    rec["samples"].setdefault(key,overlay["up"])
+                    if overlay.get("baseline_up") is not None:rec.setdefault("baseline",{}).setdefault(key,overlay["baseline_up"])
 
     if overlay.get("spot") is not None:
         point=[int(now),overlay["spot"],overlay.get("up"),overlay.get("contract_up_mid")]

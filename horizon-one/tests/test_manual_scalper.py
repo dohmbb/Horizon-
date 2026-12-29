@@ -17,6 +17,33 @@ class ManualTests(unittest.TestCase):
         self.s={};self.v=enable_manual(self.s);self.c=Contract("test",0,900,100,True)
     def step(self,t,b=None,o=None,lat=LAT):
         tick(self.s,self.c,b or bk(t),o or ov(t),t,latency=lat)
+    def trend_overlay(self,t,direction=-1):
+        o=ov(t,distance=2*direction,move=1.1*direction)
+        o["manual_context"].update(spot=100+2*direction,move10=2*direction,prior10=1.5*direction,move20=3.5*direction)
+        o["volatility"]=.35
+        return o
+    def test_near_even_down_midwindow_and_realistic_arrival(self):
+        self.step(400,bk(400,.50,.51),self.trend_overlay(400))
+        intent=self.v["pending"]
+        self.assertEqual((intent["side"],intent["mode"],intent["limit"]),("DOWN","trend",.50))
+        self.step(400.1,bk(400.1,.50,.51),self.trend_overlay(400.1))
+        self.assertFalse(self.v["positions"])
+        self.step(400.3,bk(400.3,.50,.51),self.trend_overlay(400.3))
+        self.assertEqual(self.v["positions"][0]["side"],"DOWN")
+        self.assertLessEqual(self.v["positions"][0]["cost"],5)
+    def test_near_even_up_symmetric(self):
+        self.step(400,bk(400,.49,.50),self.trend_overlay(400,1))
+        self.assertEqual(self.v["pending"]["side"],"UP")
+    def test_near_even_requires_sustained_trend(self):
+        o=self.trend_overlay(400);o["manual_context"]["prior10"]=1.
+        self.step(400,bk(400,.50,.51),o)
+        self.assertIsNone(self.v["pending"])
+    def test_near_even_reversal_cancels_and_new_signal_can_retry(self):
+        self.step(400,bk(400,.50,.51),self.trend_overlay(400))
+        self.step(400.3,bk(400.3,.50,.51),self.trend_overlay(400.3,1))
+        self.assertFalse(self.v["positions"]);self.assertIsNone(self.v["pending"])
+        self.step(410,bk(410,.50,.51),self.trend_overlay(410))
+        self.assertEqual(self.v["pending"]["side"],"DOWN")
     def test_late_roundtrip_after_arrival(self):
         self.step(840);self.assertEqual(self.v["pending"]["budget"],5)
         self.step(840.1,bk(840.1));self.assertFalse(self.v["positions"])

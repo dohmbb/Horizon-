@@ -19,6 +19,9 @@ def context(rows, spot, now, strike):
     flat=[p for t,p in rows if now-10<=t<=now-2]
     if p2 is not None and p4 is not None and len(flat)>=6:
         x.update(move=spot-p2,prior=p2-p4,flat=max(flat)-min(flat))
+    p10,p20=at(now-10),at(now-20)
+    if p10 is not None and p20 is not None:
+        x.update(move10=spot-p10,move20=spot-p20,prior10=p10-p20)
     h=next(((t,p) for t,p in rows if now-3700<=t<=now-2700),None)
     if h:x["hour_move"]=spot-h[1];x["hour_coverage"]=now-h[0]
     return x
@@ -36,11 +39,34 @@ def candidate(c,book,ov,now):
     if ov.get("slug")!=c.slug or not 0<=now-ov.get("spot_event",-1)<=1.5:return None,"Waiting for fresh spot proxy"
     if not 0<=now-x.get("at",-1)<=.5 or "move" not in x:return None,"Warming short momentum"
     remaining=c.end-now;elapsed=now-c.start
-    if not (0<=elapsed<=300 or 30<=remaining<=90):return None,"Waiting for first 5m or final 30–90s"
+    # Separate paper-only continuation setup: near-even contracts may be
+    # bought mid-window, but a cheap price or a single tick is not a signal.
+    trend=[];trend_rejections=[]
+    for side,sb,direction in (("UP",book,1),("DOWN",book.opposite(),-1)):
+        ask,bid=sb.asks[0][0],sb.bids[0][0]
+        spot=x.get("spot",c.strike)
+        near=abs(x["distance"])<=max(12.,spot*.00030)
+        if not .40<=ask<=.55:continue
+        if remaining<30 or elapsed<0:trend_rejections.append(side+": insufficient time");continue
+        if not near:trend_rejections.append(side+": outside near-strike band");continue
+        if ask-bid>.035+1e-9:trend_rejections.append(side+": wide spread");continue
+        if not all(k in x for k in ("move10","move20","prior10")):trend_rejections.append(side+": warming 20s trend");continue
+        # Both prior and recent 10s segments must point the same way,
+        # with no fresh 2-second counter-move. Scale by measured volatility.
+        scale=max(.75,ov.get("volatility",.35)*math.sqrt(10)*.65)
+        if direction*x["move10"]<scale or direction*x["prior10"]<scale*.5 or direction*x["move"]<0 or direction*x["move20"]<2*scale:
+            trend_rejections.append(side+": trend not sustained");continue
+        tier="standard" if ask-bid<=.025+1e-9 else "probe"
+        trend.append((direction*x["move20"],side,"trend",tier,sb))
+    if trend:
+        _,side,mode,tier,sb=max(trend,key=lambda o:o[0])
+        return (side,mode,tier,sb),"Near-even trend continuation (paper)"
+    trend_reason="Near-even rejected: "+"; ".join(trend_rejections) if trend_rejections else None
+    if not (0<=elapsed<=300 or 30<=remaining<=90):return None,trend_reason or "No persistent near-even trend; underdog window closed"
     late=30<=remaining<=90
-    if late and not 2<=abs(x["distance"])<=10:return None,"Late: proxy not $2–$10 from strike"
-    if late and x["flat"]>2:return None,"Late: waiting for flatness"
-    if not late and "hour_move" not in x:return None,"Early: warming prior-hour context"
+    if late and not 2<=abs(x["distance"])<=10:return None,trend_reason or "Late: proxy not $2–$10 from strike"
+    if late and x["flat"]>2:return None,trend_reason or "Late: waiting for flatness"
+    if not late and "hour_move" not in x:return None,trend_reason or "Early: warming prior-hour context"
     opts=[]
     for side,sb,direction in (("UP",book,1),("DOWN",book.opposite(),-1)):
         move=x["move"]*direction;accel=(x["move"]-x["prior"])*direction
@@ -51,7 +77,7 @@ def candidate(c,book,ov,now):
         if ask-bid>.04:continue
         tier="strong" if move>=1.25 and ask-bid<=.02 else "standard" if ask-bid<=.025 else "probe"
         opts.append((move,side,"late" if late else "early",tier,sb))
-    if not opts:return None,"No qualifying underdog ignition"
+    if not opts:return None,trend_reason or "No qualifying underdog ignition or near-even trend"
     _,side,mode,tier,sb=max(opts,key=lambda o:o[0])
     return (side,mode,tier,sb),"Signal"
 
@@ -79,7 +105,7 @@ def entry_plan(sb,risk,now):
     while qty and qty*ask+fee(qty,ask,theta)>risk+1e-9:qty-=1
     if not qty:return None
     q,g,f,_=sweep_details(sb.asks,qty,theta,participation=1.,limit=ask,side="BUY")
-    if q!=qty or g+f<risk-.25:return None
+    if q!=qty or g+f<risk-max(.25,ask+fee(1,ask,theta)+.01):return None
     n,payout,ef,_=sweep_details(sb.bids,qty,theta,participation=1.,side="SELL")
     cost=g+f;scenario=min(.95,ask*2)
     if n!=qty or cost-payout+ef>.4*cost or qty*scenario-fee(qty,scenario,theta)-cost<.4*cost:return None
@@ -121,14 +147,15 @@ def tick(v,c,b,ov,now,events,latency,history,arrival_quote,complete):
         if pnl is not None:
             v["equity"]=v["cash"]+g-f;p["peak_net"]=max(p.get("peak_net",0.),pnl)
         risk=p["initial_risk"];age=now-p["at"];late=p["mode"]=="late"
-        stop=risk*(.30 if risk>5 else .60)
+        trend=p["mode"]=="trend"
+        stop=risk*(.25 if trend else .30 if risk>5 else .60)
         why=None
         if pnl is not None:
-            if pnl>=risk:why="Fast reward capture"
+            if pnl>=risk*(.35 if trend else 1):why="Fast reward capture"
             elif pnl<=-stop:why="Risk exit"
             elif p["peak_net"]>=.25*risk and pnl<=p["peak_net"]-.10*risk:why="Profit retracement"
             elif pnl>=.25*risk and ((ov.get("manual_context") or {}).get("move",0))*(1 if p["side"]=="UP" else -1)<0:why="Momentum reversed"
-        if not why and (age>=(8 if late else 180) or c.end-now<=8):why="Time risk exit"
+        if not why and (age>=(8 if late else 90 if trend else 180) or c.end-now<=8):why="Time risk exit"
         if why and delay is not None and q and now+delay/1000<c.end and b.exchange_ts>p["event"]:
             p["exit_order"]=dict(qty=q,limit=legs[-1]["price"],event=b.exchange_ts,at=now,arrival=now+delay/1000,reason=why)
             v["reason"]="Projected exit in flight: "+why
@@ -142,7 +169,12 @@ def tick(v,c,b,ov,now,events,latency,history,arrival_quote,complete):
         if not fresh:return
         quote=arrival_quote(old,b,history,now)
         if quote is None:return
-        v["pending"]=None;sb=quote if old["side"]=="UP" else quote.opposite()
+        v["pending"]=None
+        if old["mode"]=="trend":
+            signal,_=candidate(c,quote,ov,now)
+            if not signal or signal[0]!=old["side"] or signal[1]!="trend":
+                v["missed"]=v.get("missed",0)+1;v["reason"]="Trend no longer confirmed at observed arrival";return
+        sb=quote if old["side"]=="UP" else quote.opposite()
         q,g,f,_=sweep_details(sb.asks,old["qty"],theta_at(old["arrival"]),participation=1.,limit=old["limit"],side="BUY")
         if not q or g+f>min(old["budget"],v["cash"]-v["protected_profit"])+1e-9:
             v["missed"]=v.get("missed",0)+1;v["reason"]="Projected entry missed";return
