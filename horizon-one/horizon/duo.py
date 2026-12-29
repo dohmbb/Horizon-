@@ -202,7 +202,7 @@ def tick(s,c,b,overlay,now,events=None,latency=None,history=()):
                     if overlay.get("baseline_up") is not None:rec.setdefault("baseline",{}).setdefault(str(seconds),overlay["baseline_up"])
 
     if overlay.get("spot") is not None:
-        point=[int(now),overlay["spot"],overlay.get("up")]
+        point=[int(now),overlay["spot"],overlay.get("up"),overlay.get("contract_up_mid")]
         series=d["series"]
         if series and series[-1][0]<c.start:series.clear()
         if not series or point[0]>=series[-1][0]+5:series.append(point)
@@ -334,11 +334,12 @@ class FastOverlay:
             ov.update(up=None,down=None,status="Waiting for verified streamed market")
         else:
             ov.update(market_event=b.exchange_ts,market_source=b.source)
+            if fresh(b,now):ov["contract_up_mid"]=b.mid
             if not fresh(b,now) and ov.get("up") is not None:
                 ov["status"]="Spot estimate current; venue quote aged, bots paused"
         if self.slug!=c.slug:self.series=[];self.slug=c.slug
-        if ov.get("spot") is not None:
-            point=[int(now),ov["spot"],ov.get("up")]
+        if ov.get("spot") is not None or ov.get("contract_up_mid") is not None:
+            point=[int(now),ov.get("spot"),ov.get("up"),ov.get("contract_up_mid")]
             if not self.series or point[0]>self.series[-1][0]:self.series.append(point)
             self.series=self.series[-901:]
         self.capture_opening(c,ov,now)
@@ -350,7 +351,7 @@ class FastOverlay:
             except Exception:ov=dict(status="Overlay feed unavailable",at=self.clock(),up=None,down=None)
             with _lock:
                 if _latest is None:_latest={}
-                _seq+=1;series=self.series[::5]
+                _seq+=1;series=[p for i,p in enumerate(self.series) if i%5==0 or p[0]>=int(ov.get("at",0))-90]
                 if self.series and series[-1]!=self.series[-1]:series.append(self.series[-1])
                 opening_live=next((r for r in self.opening_records() if r["start"]==int(self.clock()//900)*900),None)
                 _latest.update(overlay=ov,series=series,opening_live=opening_live);_lock.notify_all()
