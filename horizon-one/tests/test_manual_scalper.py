@@ -17,33 +17,53 @@ class ManualTests(unittest.TestCase):
         self.s={};self.v=enable_manual(self.s);self.c=Contract("test",0,900,100,True)
     def step(self,t,b=None,o=None,lat=LAT):
         tick(self.s,self.c,b or bk(t),o or ov(t),t,latency=lat)
-    def trend_overlay(self,t,direction=-1):
-        o=ov(t,distance=2*direction,move=1.1*direction)
-        o["manual_context"].update(spot=100+2*direction,move10=2*direction,prior10=1.5*direction,move20=3.5*direction)
-        o["volatility"]=.35
-        return o
-    def test_near_even_down_midwindow_and_realistic_arrival(self):
-        self.step(400,bk(400,.50,.51),self.trend_overlay(400))
+    def reversal_overlay(self,t,direction=-1,spot=None):
+        # A completed prior move and first opposite tick in 0.1s;
+        # no ten/twenty-second momentum data or even two-second data.
+        if spot is None:spot=100.
+        extreme=spot-direction*.8
+        r=[(t-.5,extreme+direction*2), (t-.2,extreme+direction*1), (t-.1,extreme)]
+        x=context([],spot,t,130.,r)
+        return dict(at=t,slug="test",spot_event=t,manual_context=x,up=None,volatility=.35)
+    def test_first_down_turn_midwindow_and_realistic_arrival(self):
+        self.step(400,bk(400,.50,.51),self.reversal_overlay(400))
         intent=self.v["pending"]
-        self.assertEqual((intent["side"],intent["mode"],intent["limit"]),("DOWN","trend",.50))
-        self.step(400.1,bk(400.1,.50,.51),self.trend_overlay(400.1))
+        self.assertEqual((intent["side"],intent["mode"],intent["limit"]),("DOWN","reversal",.50))
+        self.step(400.1,bk(400.1,.50,.51),self.reversal_overlay(400.1))
         self.assertFalse(self.v["positions"])
-        self.step(400.3,bk(400.3,.50,.51),self.trend_overlay(400.3))
+        # No second confirmation needed at arrival.
+        self.step(400.3,bk(400.3,.50,.51),ov(400.3))
         self.assertEqual(self.v["positions"][0]["side"],"DOWN")
         self.assertLessEqual(self.v["positions"][0]["cost"],5)
-    def test_near_even_up_symmetric(self):
-        self.step(400,bk(400,.49,.50),self.trend_overlay(400,1))
+    def test_first_up_turn_symmetric(self):
+        self.step(400,bk(400,.49,.50),self.reversal_overlay(400,1))
         self.assertEqual(self.v["pending"]["side"],"UP")
-    def test_near_even_requires_sustained_trend(self):
-        o=self.trend_overlay(400);o["manual_context"]["prior10"]=1.
+    def test_no_prior_move_is_not_a_reversal(self):
+        o=self.reversal_overlay(400);o["manual_context"]["rise_before_high"]=0.
         self.step(400,bk(400,.50,.51),o)
         self.assertIsNone(self.v["pending"])
-    def test_near_even_reversal_cancels_and_new_signal_can_retry(self):
-        self.step(400,bk(400,.50,.51),self.trend_overlay(400))
-        self.step(400.3,bk(400.3,.50,.51),self.trend_overlay(400.3,1))
+    def test_fast_reversal_cancels_before_arrival_and_new_signal_can_retry(self):
+        self.step(400,bk(400,.50,.51),self.reversal_overlay(400))
+        self.step(400.1,bk(400.1,.50,.51),self.reversal_overlay(400.1,1,spot=101.))
         self.assertFalse(self.v["positions"]);self.assertIsNone(self.v["pending"])
-        self.step(410,bk(410,.50,.51),self.trend_overlay(410))
+        self.step(401,bk(401,.50,.51),self.reversal_overlay(401))
         self.assertEqual(self.v["pending"]["side"],"DOWN")
+    def test_down_can_enter_above_old_55_cent_cap(self):
+        self.step(400,bk(400,.37,.38),self.reversal_overlay(400))
+        self.assertEqual(self.v["pending"]["side"],"DOWN")
+        self.assertEqual(self.v["pending"]["limit"],.63)
+    def test_fast_fill_sell_and_second_turn_in_same_window(self):
+        self.step(400,bk(400,.50,.51),self.reversal_overlay(400))
+        self.step(400.3,bk(400.3,.50,.51),ov(400.3))
+        self.step(401,bk(401,.26,.27),ov(401));self.assertIn("exit_order",self.v["positions"][0])
+        self.step(401.3,bk(401.3,.26,.27),ov(401.3))
+        self.assertFalse(self.v["positions"]);self.assertGreater(self.v["realized"],0)
+        self.step(402,bk(402,.50,.51),self.reversal_overlay(402))
+        self.assertEqual(self.v["pending"]["side"],"DOWN")
+    def test_fast_context_never_reads_future(self):
+        x=context([],100.,10,130.,[(9.5,98),(9.8,101),(9.9,101),(10.1,200)])
+        self.assertEqual(x["high"],101)
+        self.assertEqual(x["fast_move"],-1)
     def test_late_roundtrip_after_arrival(self):
         self.step(840);self.assertEqual(self.v["pending"]["budget"],5)
         self.step(840.1,bk(840.1));self.assertFalse(self.v["positions"])

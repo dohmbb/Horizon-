@@ -107,6 +107,26 @@ class DuoTests(unittest.TestCase):
         resolve(s,self.c,1,901)
         self.assertEqual(v["positions"],[])
         self.assertAlmostEqual(v["cash"],50+v["realized"])
+    def test_fast_overlay_detects_first_counter_tick_before_estimator_warmup(self):
+        import threading
+        clock=[100.];price=[100.]
+        class Spots:
+            def snapshot(self):
+                t=clock[0];p=price[0]
+                return {"A":book(t,p-.01,p+.01),"B":book(t,p-.01,p+.01)},{}
+        class Market:
+            lock=threading.Lock()
+            contract=self.c
+            def snapshot(self,c):return book(clock[0],.50,.51),None
+        fast=FastOverlay(Spots(),Market(),clock=lambda:clock[0])
+        for t,p in ((100.,100.),(100.1,101.),(100.2,102.),(100.3,101.2)):
+            clock[0]=t;price[0]=p;overlay=fast.step()
+        self.assertIsNone(overlay["up"])
+        self.assertAlmostEqual(overlay["manual_context"]["fast_move"],-.8)
+        self.assertEqual(overlay["manual_context"]["rise_before_high"],2)
+        from horizon.manual_scalper import candidate
+        sig,_=candidate(self.c,book(clock[0],.50,.51),overlay,clock[0])
+        self.assertEqual(sig[:2],("DOWN","reversal"))
     def test_fast_overlay_rollover_and_aged_market(self):
         import threading
         class Spots:

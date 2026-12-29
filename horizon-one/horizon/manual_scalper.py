@@ -10,7 +10,7 @@ NAME="Manual Scalper"
 START=50.
 LOCK=.75
 
-def context(rows, spot, now, strike):
+def context(rows, spot, now, strike, fast_rows=()):
     """Causal 1s history; current received spot can ignite between seconds."""
     x={"spot":spot,"distance":spot-strike,"at":now}
     def at(t):
@@ -19,9 +19,17 @@ def context(rows, spot, now, strike):
     flat=[p for t,p in rows if now-10<=t<=now-2]
     if p2 is not None and p4 is not None and len(flat)>=6:
         x.update(move=spot-p2,prior=p2-p4,flat=max(flat)-min(flat))
-    p10,p20=at(now-10),at(now-20)
-    if p10 is not None and p20 is not None:
-        x.update(move10=spot-p10,move20=spot-p20,prior10=p10-p20)
+    # Separate subsecond event trace: previous points must already have
+    # been received, never a future local maximum/minimum.
+    recent=[(t,p) for t,p in fast_rows if now-6<=t<now]
+    prior_tick=next(((t,p) for t,p in reversed(recent) if p!=spot),None)
+    if len(recent)>=2 and prior_tick and now-prior_tick[0]<=1.25:
+        high=max(recent,key=lambda item:(item[1],item[0]))
+        low=min(recent,key=lambda item:(item[1],-item[0]))
+        x.update(fast_move=spot-prior_tick[1],fast_age=now-prior_tick[0],
+                 high=high[1],high_at=high[0],low=low[1],low_at=low[0],
+                 rise_before_high=high[1]-min((p for t,p in recent if t<=high[0]),default=high[1]),
+                 fall_before_low=max((p for t,p in recent if t<=low[0]),default=low[1])-low[1])
     h=next(((t,p) for t,p in rows if now-3700<=t<=now-2700),None)
     if h:x["hour_move"]=spot-h[1];x["hour_coverage"]=now-h[0]
     return x
@@ -37,32 +45,32 @@ def delay_ms(latency):
 def candidate(c,book,ov,now):
     x=ov.get("manual_context") or {}
     if ov.get("slug")!=c.slug or not 0<=now-ov.get("spot_event",-1)<=1.5:return None,"Waiting for fresh spot proxy"
-    if not 0<=now-x.get("at",-1)<=.5 or "move" not in x:return None,"Warming short momentum"
+    if not 0<=now-x.get("at",-1)<=.5:return None,"Waiting for current spot context"
     remaining=c.end-now;elapsed=now-c.start
-    # Separate paper-only continuation setup: near-even contracts may be
-    # bought mid-window, but a cheap price or a single tick is not a signal.
-    trend=[];trend_rejections=[]
+    # First counter-move from an ALREADY observed local extremum. No
+    # 10/20-second directional confirmation and no near-strike restriction.
+    reversals=[];rejections=[]
     for side,sb,direction in (("UP",book,1),("DOWN",book.opposite(),-1)):
         ask,bid=sb.asks[0][0],sb.bids[0][0]
-        spot=x.get("spot",c.strike)
-        near=abs(x["distance"])<=max(12.,spot*.00030)
-        if not .40<=ask<=.55:continue
-        if remaining<30 or elapsed<0:trend_rejections.append(side+": insufficient time");continue
-        if not near:trend_rejections.append(side+": outside near-strike band");continue
-        if ask-bid>.035+1e-9:trend_rejections.append(side+": wide spread");continue
-        if not all(k in x for k in ("move10","move20","prior10")):trend_rejections.append(side+": warming 20s trend");continue
-        # Both prior and recent 10s segments must point the same way,
-        # with no fresh 2-second counter-move. Scale by measured volatility.
-        scale=max(.75,ov.get("volatility",.35)*math.sqrt(10)*.65)
-        if direction*x["move10"]<scale or direction*x["prior10"]<scale*.5 or direction*x["move"]<0 or direction*x["move20"]<2*scale:
-            trend_rejections.append(side+": trend not sustained");continue
+        if not .15<=ask<=.65:continue
+        if remaining<12 or elapsed<0:rejections.append(side+": insufficient time");continue
+        if ask-bid>.035+1e-9:rejections.append(side+": wide spread");continue
+        if "fast_move" not in x:rejections.append(side+": warming fast event trace");continue
+        scale=max(.50,ov.get("volatility",.35)*.70)
+        extreme=x["low"] if direction==1 else x["high"]
+        extreme_at=x["low_at"] if direction==1 else x["high_at"]
+        prior=x["fall_before_low"] if direction==1 else x["rise_before_high"]
+        snap=direction*(x["spot"]-extreme)
+        if not 0<now-extreme_at<=2.0 or prior<scale*2 or snap<scale or direction*x["fast_move"]<=0:
+            rejections.append(side+": no fresh turn");continue
         tier="standard" if ask-bid<=.025+1e-9 else "probe"
-        trend.append((direction*x["move20"],side,"trend",tier,sb))
-    if trend:
-        _,side,mode,tier,sb=max(trend,key=lambda o:o[0])
-        return (side,mode,tier,sb),"Near-even trend continuation (paper)"
-    trend_reason="Near-even rejected: "+"; ".join(trend_rejections) if trend_rejections else None
-    if not (0<=elapsed<=300 or 30<=remaining<=90):return None,trend_reason or "No persistent near-even trend; underdog window closed"
+        reversals.append((snap,side,"reversal",tier,sb))
+    if reversals:
+        _,side,mode,tier,sb=max(reversals,key=lambda o:o[0])
+        return (side,mode,tier,sb),"Fast observed reversal (paper)"
+    trend_reason="Fast reversal rejected: "+"; ".join(rejections) if rejections else None
+    if "move" not in x:return None,trend_reason or "Warming short momentum"
+    if not (0<=elapsed<=300 or 30<=remaining<=90):return None,trend_reason or "No fast reversal; underdog window closed"
     late=30<=remaining<=90
     if late and not 2<=abs(x["distance"])<=10:return None,trend_reason or "Late: proxy not $2–$10 from strike"
     if late and x["flat"]>2:return None,trend_reason or "Late: waiting for flatness"
@@ -77,7 +85,7 @@ def candidate(c,book,ov,now):
         if ask-bid>.04:continue
         tier="strong" if move>=1.25 and ask-bid<=.02 else "standard" if ask-bid<=.025 else "probe"
         opts.append((move,side,"late" if late else "early",tier,sb))
-    if not opts:return None,trend_reason or "No qualifying underdog ignition or near-even trend"
+    if not opts:return None,trend_reason or "No qualifying underdog ignition or fast reversal"
     _,side,mode,tier,sb=max(opts,key=lambda o:o[0])
     return (side,mode,tier,sb),"Signal"
 
@@ -147,14 +155,14 @@ def tick(v,c,b,ov,now,events,latency,history,arrival_quote,complete):
         if pnl is not None:
             v["equity"]=v["cash"]+g-f;p["peak_net"]=max(p.get("peak_net",0.),pnl)
         risk=p["initial_risk"];age=now-p["at"];late=p["mode"]=="late"
-        trend=p["mode"]=="trend"
+        trend=p["mode"] in ("trend","reversal")
         stop=risk*(.25 if trend else .30 if risk>5 else .60)
         why=None
         if pnl is not None:
             if pnl>=risk*(.35 if trend else 1):why="Fast reward capture"
             elif pnl<=-stop:why="Risk exit"
             elif p["peak_net"]>=.25*risk and pnl<=p["peak_net"]-.10*risk:why="Profit retracement"
-            elif pnl>=.25*risk and ((ov.get("manual_context") or {}).get("move",0))*(1 if p["side"]=="UP" else -1)<0:why="Momentum reversed"
+            elif pnl>=.25*risk and ((ov.get("manual_context") or {}).get("fast_move",(ov.get("manual_context") or {}).get("move",0)))*(1 if p["side"]=="UP" else -1)<0:why="Momentum reversed"
         if not why and (age>=(8 if late else 90 if trend else 180) or c.end-now<=8):why="Time risk exit"
         if why and delay is not None and q and now+delay/1000<c.end and b.exchange_ts>p["event"]:
             p["exit_order"]=dict(qty=q,limit=legs[-1]["price"],event=b.exchange_ts,at=now,arrival=now+delay/1000,reason=why)
@@ -166,13 +174,21 @@ def tick(v,c,b,ov,now,events,latency,history,arrival_quote,complete):
     if old:
         if old["slug"]!=c.slug or now-old["at"]>3 or c.end-now<=8:
             v["pending"]=None;v["unobservable"]=v.get("unobservable",0)+1;v["reason"]="Entry evidence expired";return
+        # Cancel a fast reversal only on observed invalidation BEFORE
+        # projected arrival. Do not use later spot information to erase a fill.
+        if old["mode"]=="reversal" and now<old["arrival"]:
+            x=ov.get("manual_context") or {}
+            direction=1 if old["side"]=="UP" else -1
+            if (ov.get("slug")==c.slug and 0<=now-x.get("at",-1)<=.5
+                    and direction*(x.get("spot",old["signal_spot"])-old["signal_spot"])<-old["invalidate"]):
+                v["pending"]=None;v["missed"]=v.get("missed",0)+1;v["reason"]="Fast turn invalidated before arrival";return
         if not fresh:return
         quote=arrival_quote(old,b,history,now)
         if quote is None:return
         v["pending"]=None
         if old["mode"]=="trend":
             signal,_=candidate(c,quote,ov,now)
-            if not signal or signal[0]!=old["side"] or signal[1]!="trend":
+            if not signal or signal[0]!=old["side"] or signal[1]!="reversal":
                 v["missed"]=v.get("missed",0)+1;v["reason"]="Trend no longer confirmed at observed arrival";return
         sb=quote if old["side"]=="UP" else quote.opposite()
         q,g,f,_=sweep_details(sb.asks,old["qty"],theta_at(old["arrival"]),participation=1.,limit=old["limit"],side="BUY")
@@ -180,16 +196,24 @@ def tick(v,c,b,ov,now,events,latency,history,arrival_quote,complete):
             v["missed"]=v.get("missed",0)+1;v["reason"]="Projected entry missed";return
         v["cash"]-=g+f;v["fees"]+=f
         v["positions"].append(dict(contract=asdict(c),side=old["side"],qty=q,cost=g+f,fee=f,price=g/q,at=now,event=quote.exchange_ts,mode=old["mode"],tier=old["tier"],initial_risk=g+f,peak_net=0.,order_at=old["at"],estimated_arrival=old["arrival"],execution="Projected post-arrival L2"))
+        if old["mode"]=="reversal":v["last_reversal"]=old.get("reversal_key")
         v["last_entry"]={c.slug:now};key="full" if q==old["qty"] else "partial";v[key]=v.get(key,0)+1;v["reason"]="Projected "+key+" entry"
         return
     if not fresh or delay is None:
         v["reason"]="Awaiting fresh stream and measured transport";return
-    if now-v.get("last_close",0)<2 or ov.get("spot_event",0)<=v.get("last_signal_event",0):
+    if now-v.get("last_close",0)<.25 or ov.get("spot_event",0)<=v.get("last_signal_event",0):
         v["reason"]="Waiting for a new momentum event";return
     sig,reason=candidate(c,b,ov,now)
     if sig is None:v["reason"]=reason;return
-    side,mode,tier,sb=sig;amount=budget(v,mode,tier);plan=entry_plan(sb,amount,now)
+    side,mode,tier,sb=sig
+    x=ov.get("manual_context") or {}
+    key=[c.slug,side,x.get("low_at" if side=="UP" else "high_at")]
+    if mode=="reversal" and v.get("last_reversal")==key:
+        v["reason"]="Waiting for a new local turn";return
+    amount=budget(v,mode,tier);plan=entry_plan(sb,amount,now)
     if not plan:v["reason"]="Capital, spread or exit-depth gate";return
     qty,limit=plan
     v["pending"]=dict(slug=c.slug,side=side,mode=mode,tier=tier,event=b.exchange_ts,at=now,arrival=now+delay/1000,limit=limit,qty=qty,budget=amount)
+    if mode=="reversal":
+        v["pending"].update(signal_spot=x["spot"],invalidate=max(.50,ov.get("volatility",.35)*.70),reversal_key=key)
     v["last_signal_event"]=ov["spot_event"];v["attempts"]=v.get("attempts",0)+1;v["reason"]="Projected "+mode+" entry in flight"

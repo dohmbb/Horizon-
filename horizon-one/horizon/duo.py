@@ -332,7 +332,7 @@ class FastOverlay:
     def __init__(self,spot_stream,market_stream,clock=time.time):
         self.spot_stream=spot_stream;self.market_stream=market_stream;self.clock=clock
         self.estimator=Estimator();self.stop_event=threading.Event()
-        self.series=[];self.slug=None;self.openings={};self.opening_lock=threading.Lock();self.thread=threading.Thread(target=self.run,daemon=True,name="duo-fast-overlay")
+        self.series=[];self.slug=None;self.fast_rows=deque(maxlen=100);self.fast_event=None;self.openings={};self.opening_lock=threading.Lock();self.thread=threading.Thread(target=self.run,daemon=True,name="duo-fast-overlay")
     def capture_opening(self,c,ov,now):
         with self.opening_lock:
             opening_capture(self.openings,c,ov,now)
@@ -344,12 +344,18 @@ class FastOverlay:
         spots,_=self.spot_stream.snapshot()
         with self.market_stream.lock:c=self.market_stream.contract
         if not c or not c.start<=now<c.end:
-            self.estimator.observe(spots,now);self.series=[];self.slug=None
+            self.estimator.observe(spots,now);self.series=[];self.slug=None;self.fast_rows.clear();self.fast_event=None
             ov=dict(status="Awaiting verified 15-minute market",at=now,up=None,down=None)
             self.capture_opening(None,ov,now);return ov
         b,_=self.market_stream.snapshot(c)
         ov=self.estimator.forecast(c,spots,now)
-        if ov.get("spot") is not None:ov["manual_context"]=manual_scalper.context(self.estimator.rows,ov["spot"],now,c.strike)
+        if self.slug!=c.slug:
+            self.fast_rows.clear();self.fast_event=None
+        if ov.get("spot") is not None:
+            ov["manual_context"]=manual_scalper.context(self.estimator.rows,ov["spot"],now,c.strike,self.fast_rows)
+            event=(ov.get("spot_event"),ov["spot"])
+            if event!=self.fast_event:
+                self.fast_rows.append((now,ov["spot"]));self.fast_event=event
         if not b or b.source!="stream" or b.exchange_ts is None or not 0<=now-b.exchange_ts<=8 or not b.fresh(now,8):
             ov.update(up=None,down=None,status="Waiting for verified streamed market")
         else:
