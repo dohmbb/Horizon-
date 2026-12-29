@@ -4,6 +4,7 @@ No authenticated API, contract prices excluded from probability inputs.
 from collections import deque
 from dataclasses import asdict
 from statistics import median, NormalDist
+from . import manual_scalper
 import math, time, copy, threading
 
 NAMES=("Quant","Profit Scalper")
@@ -21,6 +22,9 @@ def account():
 
 def state(s):
     return s.setdefault("duo",dict(models={n:account() for n in NAMES},overlay={},series=[],evaluation={},scores={},version="duo-experimental-v1"))
+
+def enable_manual(s):
+    return state(s)["models"].setdefault(manual_scalper.NAME, account())
 
 def opening_state(d):
     return d.setdefault("opening",dict(wins=0,losses=0,missed=0,pending={},recent=[],last_window=None,latest=None))
@@ -85,7 +89,7 @@ def fresh(book,now):
 class Estimator:
     """Independent spot-only causal estimator; not empirically calibrated."""
     def __init__(self):
-        self.rows=deque(maxlen=600)
+        self.rows=deque(maxlen=3700)
         self.last_events={}
     def observe(self,spots,now):
         active={name:b for name,b in spots.items() if name!="Polymarket US" and fresh(b,now)}
@@ -176,7 +180,9 @@ def resolve(s,c,outcome,now,events=None):
             v["pending"]=None;v["unobservable"]=v.get("unobservable",0)+1
         for p in list(v["positions"]):
             if p["contract"]["slug"]==c.slug:
-                complete(v,p,p["qty"]*int((p["side"]=="UP")==bool(outcome)),0,now,"Official settlement",events,name)
+                payout=p["qty"]*int((p["side"]=="UP")==bool(outcome))
+                if name==manual_scalper.NAME:manual_scalper.close(v,p,payout,0,now,"Official settlement",events,p["qty"],complete)
+                else:complete(v,p,payout,0,now,"Official settlement",events,name)
 
 def tick(s,c,b,overlay,now,events=None,latency=None,history=()):
     """First fresh quote creates an intent; later quote confirms it.
@@ -202,6 +208,8 @@ def tick(s,c,b,overlay,now,events=None,latency=None,history=()):
         if not series or point[0]>=series[-1][0]+5:series.append(point)
         d["series"]=series[-181:]
     for name,v in d["models"].items():
+        if name==manual_scalper.NAME:
+            manual_scalper.tick(v,c,b,overlay,now,events,latency,history,arrival_quote,complete);continue
         p=v["positions"][0] if v["positions"] else None
         if p:
             if p["contract"]["slug"]!=c.slug or not fresh(b,now) or b.source!="stream":
@@ -296,7 +304,7 @@ def latest(now,after=None):
         view={"overlay":copy.deepcopy(_latest.get("overlay",{})),"series":copy.deepcopy(_latest.get("series",[])),
               "sequence":_seq,"models":{},"scores":copy.deepcopy(_latest.get("scores",{})),"opening":copy.deepcopy(_latest.get("opening",{})),"opening_live":copy.deepcopy(_latest.get("opening_live"))}
         for name,v in _latest.get("models",{}).items():
-            view["models"][name]={k:copy.deepcopy(v.get(k)) for k in ("cash","equity","realized","fees","wins","losses","reason","positions","attempts","full","partial","missed","unobservable")}
+            view["models"][name]={k:copy.deepcopy(v.get(k)) for k in ("cash","equity","realized","fees","wins","losses","reason","positions","attempts","full","partial","missed","unobservable","protected_profit","delay_ms","reference","estimated_resale_win_rate","sample_n","mean_return")}
             view["models"][name]["trades"]=copy.deepcopy(v.get("trades",[])[-4:])
         return view
 
@@ -321,6 +329,7 @@ class FastOverlay:
             self.capture_opening(None,ov,now);return ov
         b,_=self.market_stream.snapshot(c)
         ov=self.estimator.forecast(c,spots,now)
+        if ov.get("spot") is not None:ov["manual_context"]=manual_scalper.context(self.estimator.rows,ov["spot"],now,c.strike)
         if not b or b.source!="stream" or b.exchange_ts is None or not 0<=now-b.exchange_ts<=8 or not b.fresh(now,8):
             ov.update(up=None,down=None,status="Waiting for verified streamed market")
         else:

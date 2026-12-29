@@ -901,7 +901,7 @@ def run(store):
     if runner:runner.start()
     fast_overlay=duo.FastOverlay(spots,streams[900]) if duo_only else None
     if fast_overlay:
-        duo.publish(s,committed=True);fast_overlay.start()
+        duo.enable_manual(s);duo.publish(s,committed=True);fast_overlay.start()
     maintenance=luxury_retention.Maintenance(store.pg,snapshot) if store.pg else None
     try:
         with ThreadPoolExecutor(max_workers=2) as pool, ThreadPoolExecutor(max_workers=2) as short_discovery, ThreadPoolExecutor(max_workers=2) as hour_discovery:
