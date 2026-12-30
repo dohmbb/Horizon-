@@ -262,6 +262,11 @@ def serve(path,port,postgres_url=None):
             url=urlsplit(self.path)
             if url.path=="/":
                 data=Path(__file__).with_name("duo.html" if os.getenv("HORIZON_DUO_ONLY","0")=="1" else "luxury.html").read_bytes();ctype="text/html"
+            elif url.path=="/underdog":
+                data=Path(__file__).with_name("underdog.html").read_bytes();ctype="text/html; charset=utf-8"
+            elif url.path=="/api/horizon/underdog":
+                from . import underdog
+                data=json.dumps(underdog.snapshot(),allow_nan=False,separators=(",",":")).encode();ctype="application/json"
             elif url.path=="/api/horizon/duo" and os.getenv("HORIZON_DUO_ONLY","0")=="1":
                 from . import duo
                 from .luxury import dashboard_snapshot
@@ -446,11 +451,14 @@ def main():
                 threading.Thread(target=research_worker,args=(a.db,pg),daemon=True,name="research15-paper").start()
             from .luxury import worker as luxury_worker
             threading.Thread(target=luxury_worker,args=(a.db,pg),daemon=True,name="luxury-paper").start()
+            from .underdog import worker as underdog_worker
+            threading.Thread(target=underdog_worker,args=(a.db,pg),daemon=True,name="underdog-paper").start()
             if pg and os.getenv("HORIZON_DUO_ONLY","0")!="1":
                 from .momentum_forward import worker as momentum_worker
                 threading.Thread(target=momentum_worker,args=(pg,),daemon=True,name="momentum-forward-paper").start()
         serve(a.db,a.port,pg)
 if __name__=="__main__":main()
+
 
 
 
