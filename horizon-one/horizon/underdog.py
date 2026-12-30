@@ -5,7 +5,7 @@ import copy,datetime,json,math,os,sqlite3,threading,time,urllib.request
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_EVEN
 from pathlib import Path
 
-VERSION="underdog-paper-v1.1"
+VERSION="underdog-paper-v1.2"
 INITIAL=100.0
 STAKE=10.0
 THETA=.11
@@ -16,7 +16,7 @@ LOCK_ID=670019182563
 BASE="https://gateway.polymarket.us"
 MUTEX=threading.Lock()
 MARKET_STREAM=None
-DIAG={"evaluated_minutes":0,"book_errors":0,"depth_skips":0,"last_signal":None,"last_error":None}
+DIAG={"evaluated_minutes":0,"evaluated_quotes":0,"eligible_signals":0,"book_errors":0,"entry_book_errors":0,"depth_skips":0,"low_vol_skips":0,"price_skips":0,"last_signal":None,"last_error":None}
 VIEW={"version":VERSION,"status":"Initializing paper ledger","cash":None,"last_tick":None}
 def now_iso(t):return datetime.datetime.fromtimestamp(t,datetime.timezone.utc).isoformat()
 def slug_for(s):return datetime.datetime.fromtimestamp(s,datetime.timezone.utc).strftime("cpc-btc-updown-15m-%Y-%m-%d-%H%Mz")
@@ -212,7 +212,7 @@ def worker(path,pg=None):
                 try:store.close()
                 except Exception:pass
 def run(store,s):
-    f=None;feat_min=None;last_feat_try=0.;evaluated=None;last_settle=0.;last_peak_saved=None
+    f=None;feat_min=None;last_feat_try=0.;evaluated=None;last_quote=None;last_settle=0.
     while True:
         start_loop=time.monotonic();now=time.time();ws=int(now//900)*900;slug=slug_for(ws);p=s["position"];b=None
         try:
@@ -234,8 +234,9 @@ def run(store,s):
                 msg="Window closed to new entries" if not entry_window else "One entry per window" if s["last_entry_window"]==ws else "Cash below fixed $10 order; paper runner paused"
                 try:b=fetch_book(slug)
                 except ValueError as ex:DIAG["last_error"]=str(ex);DIAG["book_errors"]+=1
+                else:DIAG["last_error"]=None
                 publish(s,msg,b=b,f=f);time.sleep(2);continue
-            b=fetch_book(p["slug"] if p else slug);now=time.time()
+            b=fetch_book(p["slug"] if p else slug);now=time.time();DIAG["last_error"]=None
             if p:
                 old=(p["peak_bid"],p["armed"],p.get("exit_requested"))
                 reason=exit_reason(p,b,f,now)
@@ -252,20 +253,35 @@ def run(store,s):
                     publish(s,"Holding · trailing armed" if p["armed"] else "Holding · watching BTC trend",b,f)
             else:
                 current_min=int(now//60)*60
-                # One causal signal evaluation per minute, with current completed candles.
-                if f is None or f["minute"]!=current_min or evaluated==current_min:
-                    publish(s,"Waiting for next completed minute",b,f);time.sleep(1);continue
-                evaluated=current_min
-                DIAG["evaluated_minutes"]+=1
+                # Reference features remain minute-aligned, but scan each new
+                # executable exchange observation for a qualifying transient quote.
+                if f is None or f["minute"]!=current_min:
+                    publish(s,"Waiting for current completed BTC candles",b,f);time.sleep(.25);continue
+                quote=(b["slug"], b["event"],current_min)
+                if quote==last_quote:
+                    time.sleep(.20);continue
+                last_quote=quote
+                if evaluated!=current_min:
+                    evaluated=current_min
+                    DIAG["evaluated_minutes"]+=1
+                DIAG["evaluated_quotes"]+=1
                 side=signal(b,f,now)
                 DIAG["last_signal"]={"at":now,"side":side,"vol":f["vol"],"trend15":f["trend15"],"up_ask":side_levels(b,"UP","buy")[0][0],"down_ask":side_levels(b,"DOWN","buy")[0][0]}
                 if not side:
-                    msg="Volatility below entry threshold" if f["vol"]<VOL_THRESHOLD else "Trend-aligned contract outside 15–30¢"
+                    low_vol=f["vol"]<VOL_THRESHOLD
+                    DIAG["low_vol_skips" if low_vol else "price_skips"]+=1
+                    msg="Volatility below entry threshold" if low_vol else "Trend-aligned contract outside 15–30¢"
                     publish(s,msg,b,f)
                 elif not 60<=now-ws<300:publish(s,"Entry interval expired",b,f)
                 else:
+                    DIAG["eligible_signals"]+=1
                     signal_ask=side_levels(b,side,"buy")[0][0];limit=min(.31,round(signal_ask+MAX_SLIP,4));qty=entry_qty(STAKE,limit)
-                    second=confirm_book(b);now=time.time()
+                    # Do not consume the whole minute if the first attempt cannot fill.
+                    try:second=confirm_book(b)
+                    except ValueError:
+                        DIAG["depth_skips"]+=1
+                        publish(s,"Entry skipped: no fresh confirming quote; scanning again",b,f);continue
+                    now=time.time()
                     fill=verify(b,second,side,"buy",limit,qty,now)
                     # Recheck causal signal on same minute; permit at most 1c adverse quote, not unlimited chasing.
                     if fill and 60<=now-ws<300 and int(now//60)*60==current_min and fill["gross"]+fill["fee"]<=STAKE+1e-8 and s["cash"]>=STAKE:
@@ -277,6 +293,6 @@ def run(store,s):
                         DIAG["depth_skips"]+=1;publish(s,"Entry skipped: full-size depth or price no longer valid",second,f)
         except PersistenceError:raise
         except Exception as e:
-            DIAG["book_errors"]+=1;DIAG["last_error"]=str(e) if isinstance(e,ValueError) else type(e).__name__
+            DIAG["book_errors"]+=1;DIAG["entry_book_errors"]+=int(60<=time.time()-ws<300);DIAG["last_error"]=str(e) if isinstance(e,ValueError) else type(e).__name__
             publish(s,"Waiting for verified stream: "+DIAG["last_error"],f=f)
-        time.sleep(max(.4,1.15-(time.monotonic()-start_loop)))
+        time.sleep(max(.15,.30-(time.monotonic()-start_loop)))
