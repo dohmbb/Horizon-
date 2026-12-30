@@ -167,19 +167,43 @@ class DuoTests(unittest.TestCase):
         self.assertEqual(o["wins"],1)
     def test_opening_missed_not_backfilled_and_no_midwindow_start(self):
         records={};opening_capture(records,None,{},2)
-        opening_capture(records,self.c,self.opening_overlay(.90,16),16)
+        opening_capture(records,self.c,self.opening_overlay(.90,61),61)
         self.assertEqual(records["0"]["status"],"missed")
         s={};ingest_openings(s,records.values());self.assertEqual(opening_state(state(s))["missed"],1)
         records={};opening_capture(records,self.c,self.opening_overlay(.90,100),100)
         self.assertEqual(records,{})
     def test_opening_uses_fresh_current_window_and_down_loss(self):
-        records={};ov=self.opening_overlay(.40,2);ov["market_event"]=-1
+        records={};ov=self.opening_overlay(.40,2);ov["spot_event"]=-1
         opening_capture(records,self.c,ov,2)
         self.assertEqual(records["0"]["status"],"waiting")
-        opening_capture(records,self.c,self.opening_overlay(.40,11),11)
+        ov=self.opening_overlay(.40,51);ov.pop("market_event");ov["contract_up_mid"]=.90
+        opening_capture(records,self.c,ov,51)
         self.assertEqual(records["0"]["side"],"DOWN")
         s={};ingest_openings(s,records.values());resolve(s,self.c,1,901)
         self.assertEqual(opening_state(state(s))["losses"],1)
+    def test_opening_waits_on_weak_or_disagreeing_signal_then_locks_underdog(self):
+        records={};ov=self.opening_overlay(.51,4);ov["raw_up"]=.51
+        opening_capture(records,self.c,ov,4)
+        self.assertEqual(records["0"]["status"],"waiting")
+        ov=self.opening_overlay(.46,22);ov["raw_up"]=.55
+        opening_capture(records,self.c,ov,22)
+        self.assertEqual(records["0"]["status"],"waiting")
+        ov=self.opening_overlay(.49,58);ov["raw_up"]=.49;ov["contract_up_mid"]=.9
+        opening_capture(records,self.c,ov,58)
+        self.assertEqual(records["0"]["side"],"DOWN")
+        opening_capture(records,self.c,self.opening_overlay(.9,59),59)
+        self.assertEqual(records["0"]["side"],"DOWN")
+    def test_opening_restores_committed_direction_after_restart(self):
+        from unittest.mock import patch
+        from horizon import duo
+        s={};records={}
+        opening_capture(records,self.c,self.opening_overlay(.65,10),10)
+        ingest_openings(s,records.values())
+        fast=FastOverlay(None,None)
+        with patch.object(duo,"_latest",{"opening":opening_state(state(s))}),patch.object(fast.thread,"start"):
+            fast.start()
+        fast.capture_opening(self.c,self.opening_overlay(.1,30),30)
+        self.assertEqual(fast.opening_records()[0]["side"],"UP")
     def test_large_movement_risk_bounded_and_monotonic(self):
         a=risk_meter(50000,.1,60);b=risk_meter(50000,2,60);c=risk_meter(50000,10,60)
         self.assertEqual(a["threshold"],25)
