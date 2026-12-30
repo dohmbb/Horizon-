@@ -329,17 +329,35 @@ def latest(now,after=None):
         if after is not None:_lock.wait_for(lambda:_seq>after,timeout=1.)
         if _latest is None:return None
         view={"overlay":copy.deepcopy(_latest.get("overlay",{})),"series":copy.deepcopy(_latest.get("series",[])),
+              "spot_candles":copy.deepcopy(_latest.get("spot_candles",[])),"candle_seconds":CANDLE_SECONDS,
               "sequence":_seq,"models":{},"scores":copy.deepcopy(_latest.get("scores",{})),"opening":copy.deepcopy(_latest.get("opening",{})),"opening_live":copy.deepcopy(_latest.get("opening_live"))}
         for name,v in _latest.get("models",{}).items():
             view["models"][name]={k:copy.deepcopy(v.get(k)) for k in ("cash","equity","realized","fees","wins","losses","reason","positions","attempts","full","partial","missed","unobservable","protected_profit","delay_ms","reference","estimated_resale_win_rate","sample_n","mean_return")}
             view["models"][name]["trades"]=copy.deepcopy(v.get("trades",[])[-4:])
         return view
 
+CANDLE_SECONDS=15
+
+def record_spot_candle(candles, now, price):
+    """Observed composite spot midpoint OHLC, bucketed by receipt time.
+    No interpolation, rollover carry, or construction from contract price.
+    Row: [bucket_start, open, high, low, close, first_at, last_at, max_gap].
+    """
+    if not isinstance(price,(int,float)) or not math.isfinite(price) or price<=0:return
+    start=int(now//CANDLE_SECONDS)*CANDLE_SECONDS
+    if candles and now<candles[-1][6]:return
+    if not candles or candles[-1][0]!=start:
+        candles.append([start,price,price,price,price,now,now,0.])
+    else:
+        row=candles[-1]
+        row[2]=max(row[2],price);row[3]=min(row[3],price);row[4]=price
+        row[7]=max(row[7],now-row[6]);row[6]=now
+
 class FastOverlay:
     def __init__(self,spot_stream,market_stream,clock=time.time):
         self.spot_stream=spot_stream;self.market_stream=market_stream;self.clock=clock
         self.estimator=Estimator();self.stop_event=threading.Event()
-        self.series=[];self.slug=None;self.fast_rows=deque(maxlen=100);self.fast_event=None;self.openings={};self.opening_lock=threading.Lock();self.thread=threading.Thread(target=self.run,daemon=True,name="duo-fast-overlay")
+        self.series=[];self.candles=[];self.slug=None;self.fast_rows=deque(maxlen=100);self.fast_event=None;self.openings={};self.opening_lock=threading.Lock();self.thread=threading.Thread(target=self.run,daemon=True,name="duo-fast-overlay")
     def capture_opening(self,c,ov,now):
         with self.opening_lock:
             opening_capture(self.openings,c,ov,now)
@@ -351,7 +369,7 @@ class FastOverlay:
         spots,_=self.spot_stream.snapshot()
         with self.market_stream.lock:c=self.market_stream.contract
         if not c or not c.start<=now<c.end:
-            self.estimator.observe(spots,now);self.series=[];self.slug=None;self.fast_rows.clear();self.fast_event=None
+            self.estimator.observe(spots,now);self.series=[];self.candles=[];self.slug=None;self.fast_rows.clear();self.fast_event=None
             ov=dict(status="Awaiting verified 15-minute market",at=now,up=None,down=None)
             self.capture_opening(None,ov,now);return ov
         b,_=self.market_stream.snapshot(c)
@@ -374,7 +392,8 @@ class FastOverlay:
             if fresh(b,now):ov["contract_up_mid"]=b.mid
             if not fresh(b,now) and ov.get("up") is not None:
                 ov["status"]="Spot estimate current; venue quote aged, bots paused"
-        if self.slug!=c.slug:self.series=[];self.slug=c.slug
+        if self.slug!=c.slug:self.series=[];self.candles=[];self.slug=c.slug
+        if ov.get("spot") is not None:record_spot_candle(self.candles,now,ov["spot"])
         if ov.get("spot") is not None or ov.get("contract_up_mid") is not None:
             point=[int(now),ov.get("spot"),ov.get("up"),ov.get("contract_up_mid")]
             if not self.series or point[0]>self.series[-1][0]:self.series.append(point)
@@ -391,7 +410,7 @@ class FastOverlay:
                 _seq+=1;series=[p for i,p in enumerate(self.series) if i%5==0 or p[0]>=int(ov.get("at",0))-90]
                 if self.series and series[-1]!=self.series[-1]:series.append(self.series[-1])
                 opening_live=next((r for r in self.opening_records() if r["start"]==int(self.clock()//900)*900),None)
-                _latest.update(overlay=ov,series=series,opening_live=opening_live);_lock.notify_all()
+                _latest.update(overlay=ov,series=series,spot_candles=copy.deepcopy(self.candles),opening_live=opening_live);_lock.notify_all()
             self.stop_event.wait(.10)
     def start(self):
         # The committed opening ledger is published before starting this thread.
