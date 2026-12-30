@@ -1,4 +1,5 @@
 import tempfile,time,unittest
+from types import SimpleNamespace
 from horizon import underdog as u
 class TestUnderdog(unittest.TestCase):
     def book(self,t,qty=100):
@@ -37,6 +38,12 @@ class TestUnderdog(unittest.TestCase):
             with self.assertRaises(ValueError):u.settle_position(s,dict(slug='x',settlement=1),1)
             u.settle_position(s,dict(slug='t',settlement=1),2);db.save(s);db.close()
             db=u.Store(None,d+'/db');s=db.load();self.assertEqual(s['cash'],122);self.assertEqual(s['realized'],22);self.assertEqual(s['wins'],1);db.close()
+    def test_shared_stream_rejects_rest_and_stale(self):
+        b=SimpleNamespace(source="stream",exchange_ts=99.9,received=100,bids=[(.69,100)],asks=[(.71,100)],valid=lambda:True)
+        self.assertEqual(u.stream_book(b,"test",100.2)["offers"],[(.71,100)])
+        with self.assertRaises(ValueError):u.stream_book(b,"test",104)
+        b.source="rest"
+        with self.assertRaises(ValueError):u.stream_book(b,"test",100.2)
     def test_stale(self):
         with self.assertRaises(ValueError):u.parse_book({'marketData':{'marketSlug':'test','state':'MARKET_STATE_OPEN','transactTime':'1970-01-01T00:00:00Z'}},'test',100)
 if __name__=='__main__':unittest.main()

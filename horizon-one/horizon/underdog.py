@@ -5,7 +5,7 @@ import copy,datetime,json,math,os,sqlite3,threading,time,urllib.request
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_EVEN
 from pathlib import Path
 
-VERSION="underdog-paper-v1"
+VERSION="underdog-paper-v1.1"
 INITIAL=100.0
 STAKE=10.0
 THETA=.11
@@ -15,6 +15,8 @@ MAX_AGE=3.0
 LOCK_ID=670019182563
 BASE="https://gateway.polymarket.us"
 MUTEX=threading.Lock()
+MARKET_STREAM=None
+DIAG={"evaluated_minutes":0,"book_errors":0,"depth_skips":0,"last_signal":None,"last_error":None}
 VIEW={"version":VERSION,"status":"Initializing paper ledger","cash":None,"last_tick":None}
 def now_iso(t):return datetime.datetime.fromtimestamp(t,datetime.timezone.utc).isoformat()
 def slug_for(s):return datetime.datetime.fromtimestamp(s,datetime.timezone.utc).strftime("cpc-btc-updown-15m-%Y-%m-%d-%H%Mz")
@@ -39,10 +41,36 @@ def parse_book(raw,slug,seen):
     bids=levels("bids",True);offers=levels("offers",False)
     if not bids or not offers or bids[0][0]>=offers[0][0]:raise ValueError("missing or crossed book")
     return {"slug":slug,"event":event,"seen":seen,"bids":bids,"offers":offers}
+def register_market_stream(stream):
+    """Borrow the existing read-only DUO market stream, never create another socket."""
+    global MARKET_STREAM
+    MARKET_STREAM=stream
+def stream_book(book,slug,now):
+    if book is None or book.source!="stream" or book.exchange_ts is None:
+        raise ValueError("No timestamped streamed book")
+    if not -0.25<=now-book.exchange_ts<=MAX_AGE or not 0<=now-book.received<=MAX_AGE:
+        raise ValueError("Streamed book stale")
+    if not book.valid():raise ValueError("Invalid streamed book")
+    # Shared MarketStream already normalizes both outcomes to UP.
+    return {"slug":slug,"event":book.exchange_ts,"seen":book.received,"bids":list(book.bids),"offers":list(book.asks),"source":"stream"}
 def fetch_book(slug):
-    start=time.monotonic();r=get("/v1/markets/"+slug+"/book");seen=time.time()
-    if time.monotonic()-start>MAX_AGE:raise ValueError("slow book request")
-    return parse_book(r,slug,seen)
+    stream=MARKET_STREAM
+    if stream is None:raise ValueError("Awaiting shared market stream")
+    with stream.lock:c=stream.contract
+    if not c or c.slug!=slug:raise ValueError("Awaiting matching streamed contract")
+    b,error=stream.snapshot(c)
+    return stream_book(b,slug,time.time())
+def confirm_book(first,timeout=1.5):
+    # Wait on genuinely later exchange updates; do not manufacture a new receipt.
+    deadline=time.monotonic()+timeout
+    time.sleep(.15)
+    while time.monotonic()<deadline:
+        try:
+            b=fetch_book(first["slug"])
+            if b["event"]>first["event"] and b["seen"]>first["seen"] and b["seen"]>=first["seen"]+.10:return b
+        except ValueError:pass
+        time.sleep(.05)
+    raise ValueError("No later streamed book within confirmation interval")
 def side_levels(b,side,action):
     # US exchange exposes the single YES book: NO ask=1-YES bid, NO bid=1-YES ask.
     if side=="UP":return b["offers"] if action=="buy" else b["bids"]
@@ -130,7 +158,7 @@ def audit(first,second,side,action,limit,fill):
     return {"signal_event":first["event"],"fill_event":second["event"],"signal_seen":first["seen"],"fill_seen":second["seen"],
             "signal_best":side_levels(first,side,action)[0][0],"limit":limit,
             "slippage":round((fill["vwap"]-side_levels(first,side,action)[0][0])*(1 if action=="buy" else -1),6),
-            "vwap":fill["vwap"],"levels":fill["levels"],"qty":fill["qty"],"fee":fill["fee"],"source":"two observed US L2 books; paper only"}
+            "vwap":fill["vwap"],"levels":fill["levels"],"qty":fill["qty"],"fee":fill["fee"],"source":"two observed US streamed L2 books; paper only"}
 def verify(first,second,side,action,limit,qty,now):
     if first["slug"]!=second["slug"] or second["seen"]<=first["seen"] or second["event"]<=first["event"] or not -0.25<=now-second["event"]<=MAX_AGE or not -0.25<=now-first["event"]<=MAX_AGE or not 0<=now-second["seen"]<=1:return None
     # Both quotes must support the full order within the same price cap.
@@ -162,8 +190,8 @@ def publish(s,status,b=None,f=None,now=None):
         if v:mark=round(v["gross"]-v["fee"],6)
     equity=s["cash"]+(mark if mark is not None else 0) if not p or mark is not None else None
     v={**copy.deepcopy(s),"status":status,"last_tick":now,"paper_only":True,"initial":INITIAL,"stake":STAKE,
-       "equity":equity,"position_mark":mark,"vol_threshold":VOL_THRESHOLD,"market":None,"reference":f}
-    if b:v["market"]={"slug":b["slug"],"event":b["event"],"up_ask":side_levels(b,"UP","buy")[0][0],"down_ask":side_levels(b,"DOWN","buy")[0][0],"up_bid":side_levels(b,"UP","sell")[0][0],"down_bid":side_levels(b,"DOWN","sell")[0][0]}
+       "equity":equity,"position_mark":mark,"vol_threshold":VOL_THRESHOLD,"market":None,"reference":f,"diagnostics":copy.deepcopy(DIAG),"version":VERSION}
+    if b:v["market"]={"slug":b["slug"],"event":b["event"],"source":b.get("source"),"up_ask":side_levels(b,"UP","buy")[0][0],"down_ask":side_levels(b,"DOWN","buy")[0][0],"up_bid":side_levels(b,"UP","sell")[0][0],"down_bid":side_levels(b,"DOWN","sell")[0][0]}
     with MUTEX:VIEW.clear();VIEW.update(v)
 def snapshot():
     with MUTEX:return copy.deepcopy(VIEW)
@@ -198,13 +226,15 @@ def run(store,s):
             # Only request books inside eligible entry interval, or for an existing position;
             # otherwise poll at lower rate to reduce shared-service load.
             minute=int(now//60)*60;elapsed=now-ws;entry_window=60<=elapsed<300
-            if feat_min!=minute and (entry_window or p) and now-last_feat_try>=3:
+            if feat_min!=minute and now-last_feat_try>=3:
                 last_feat_try=now
                 try:f=features(minute);feat_min=minute
-                except Exception:f=None
+                except Exception as ex:f=None;DIAG["last_error"]="Reference history: "+type(ex).__name__
             if not p and (not entry_window or s["last_entry_window"]==ws or s["cash"]<STAKE):
                 msg="Window closed to new entries" if not entry_window else "One entry per window" if s["last_entry_window"]==ws else "Cash below fixed $10 order; paper runner paused"
-                publish(s,msg,f=f);time.sleep(2);continue
+                try:b=fetch_book(slug)
+                except ValueError as ex:DIAG["last_error"]=str(ex);DIAG["book_errors"]+=1
+                publish(s,msg,b=b,f=f);time.sleep(2);continue
             b=fetch_book(p["slug"] if p else slug);now=time.time()
             if p:
                 old=(p["peak_bid"],p["armed"],p.get("exit_requested"))
@@ -213,7 +243,7 @@ def run(store,s):
                     p["exit_requested"]=reason
                     if old!=(p["peak_bid"],p["armed"],p.get("exit_requested")):store.save(s)
                     limit=max(.01,round(side_levels(b,p["side"],"sell")[0][0]-MAX_SLIP,4))
-                    time.sleep(.15);second=fetch_book(p["slug"]);fill=verify(b,second,p["side"],"sell",limit,p["qty"],time.time())
+                    second=confirm_book(b);fill=verify(b,second,p["side"],"sell",limit,p["qty"],time.time())
                     if fill and time.time()<p["end"]:
                         close_position(s,round(fill["gross"]-fill["fee"],6),fill["fee"],reason,time.time(),audit(b,second,p["side"],"sell",limit,fill));store.save(s);publish(s,"Verified-depth paper exit",second,f);continue
                     publish(s,"Exit pending: fresh full-size depth not verified",second,f)
@@ -226,12 +256,16 @@ def run(store,s):
                 if f is None or f["minute"]!=current_min or evaluated==current_min:
                     publish(s,"Waiting for next completed minute",b,f);time.sleep(1);continue
                 evaluated=current_min
+                DIAG["evaluated_minutes"]+=1
                 side=signal(b,f,now)
-                if not side:publish(s,"Waiting for high volatility and aligned 15m trend at 15–30¢",b,f)
+                DIAG["last_signal"]={"at":now,"side":side,"vol":f["vol"],"trend15":f["trend15"],"up_ask":side_levels(b,"UP","buy")[0][0],"down_ask":side_levels(b,"DOWN","buy")[0][0]}
+                if not side:
+                    msg="Volatility below entry threshold" if f["vol"]<VOL_THRESHOLD else "Trend-aligned contract outside 15–30¢"
+                    publish(s,msg,b,f)
                 elif not 60<=now-ws<300:publish(s,"Entry interval expired",b,f)
                 else:
                     signal_ask=side_levels(b,side,"buy")[0][0];limit=min(.31,round(signal_ask+MAX_SLIP,4));qty=entry_qty(STAKE,limit)
-                    time.sleep(.15);second=fetch_book(slug);now=time.time()
+                    second=confirm_book(b);now=time.time()
                     fill=verify(b,second,side,"buy",limit,qty,now)
                     # Recheck causal signal on same minute; permit at most 1c adverse quote, not unlimited chasing.
                     if fill and 60<=now-ws<300 and int(now//60)*60==current_min and fill["gross"]+fill["fee"]<=STAKE+1e-8 and s["cash"]>=STAKE:
@@ -239,8 +273,10 @@ def run(store,s):
                         s["cash"]=round(s["cash"]-cost,6);s["fees"]=round(s["fees"]+fill["fee"],6);s["last_entry_window"]=ws
                         s["position"]={"slug":slug,"side":side,"qty":fill["qty"],"cost":cost,"entry_fee":fill["fee"],"entry_price":fill["vwap"],"opened_at":now,"end":ws+900,"peak_bid":side_levels(second,side,"sell")[0][0],"armed":False,"exit_requested":None,"signal":f,"entry_audit":audit(b,second,side,"buy",limit,fill)}
                         store.save(s);publish(s,"Verified-depth paper entry",second,f)
-                    else:publish(s,"Entry skipped: full-size depth or price no longer valid",second,f)
+                    else:
+                        DIAG["depth_skips"]+=1;publish(s,"Entry skipped: full-size depth or price no longer valid",second,f)
         except PersistenceError:raise
         except Exception as e:
-            publish(s,"Waiting for fresh verified market data ("+type(e).__name__+")",f=f)
+            DIAG["book_errors"]+=1;DIAG["last_error"]=str(e) if isinstance(e,ValueError) else type(e).__name__
+            publish(s,"Waiting for verified stream: "+DIAG["last_error"],f=f)
         time.sleep(max(.4,1.15-(time.monotonic()-start_loop)))

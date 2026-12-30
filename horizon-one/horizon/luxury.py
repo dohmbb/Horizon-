@@ -896,6 +896,8 @@ def run(store):
     s=store.load();s["worker_role"]="leader";s["last_tick"]=0;s["status"]="Starting verified market feeds";s.pop("worker_error",None);publish(s);features=Features()
     wake=threading.Event();spots=SpotStreams(wake);latency_calibration=luxury_latency.Calibration()
     streams={h:MarketStream(wake) for h in (900,3600)}
+    from . import underdog
+    underdog.register_market_stream(streams[900])
     recovery={h:FeedRecovery(streams[h],spots,wake,market_only=(h==900)) for h in streams}
     contracts={h:None for h in streams};due={h:0 for h in streams};missing_since={h:None for h in streams};lookups={};resolutions={};retry={};last_saved=0.;discovery_errors={}
     if runner:runner.start()
@@ -1124,6 +1126,7 @@ def worker(path,pg,sleep=time.sleep):
                     return
     finally:
         store.close()
+
 
 
 
