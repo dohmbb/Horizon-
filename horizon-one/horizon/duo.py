@@ -12,7 +12,8 @@ BANKROLL=50.
 MIN_GROSS=10.
 MAX_SPEND=12.50
 MAX_AGE=2.
-OPEN_SECONDS=15.
+OPEN_SECONDS=60.
+OPEN_VERSION='opening-v2'
 CDF=NormalDist().cdf
 
 def account():
@@ -30,7 +31,7 @@ def opening_state(d):
     return d.setdefault("opening",dict(wins=0,losses=0,missed=0,pending={},recent=[],last_window=None,latest=None))
 
 def opening_capture(records,c,ov,now):
-    """Lock first valid forecast within opening window; never backfill or use price quotes."""
+    """Lock one independent, causal prediction in the first 60 seconds; never backfill."""
     start=int(now//900)*900
     for key in list(records):
         r=records[key]
@@ -42,13 +43,19 @@ def opening_capture(records,c,ov,now):
     r=records.get(key)
     if not r or r["status"]!="waiting" or not c or c.start!=start:return
     prob=ov.get("up")
-    if (not isinstance(prob,(float,int)) or not 0<=prob<=1 or ov.get("slug")!=c.slug
-            or not 0<=now-ov.get("spot_event",-1)<=MAX_AGE
-            or not c.start<=ov.get("market_event",-1)<=now
-            or now-ov["market_event"]>MAX_AGE):return
-    side="UP" if prob>=.5 else "DOWN"
-    r.update(status="locked",slug=c.slug,contract=asdict(c),at=now,seconds=now-start,
-             side=side,initial_probability=prob if side=="UP" else 1-prob,initial_up=prob)
+    if (not isinstance(prob,(float,int)) or isinstance(prob,bool) or not 0<=prob<=1 or ov.get("slug")!=c.slug
+            or not 0<=now-ov.get("spot_event",-1)<=MAX_AGE):return
+    # Never use Polymarket price or quote freshness as a directional veto.
+    # Accept stronger spot signals earlier; relax toward the end of the minute.
+    # Raw and smoothed estimates should agree, so a transient crossing cannot
+    # immediately lock the opposite direction. This is experimental, not calibrated.
+    raw=ov.get("raw_up",prob)
+    elapsed=now-start
+    margin=.025 if elapsed<20 else .015 if elapsed<40 else .005 if elapsed<55 else 0.
+    if not isinstance(raw,(float,int)) or not 0<=raw<=1 or prob==.5 or (raw-.5)*(prob-.5)<=0 or abs(prob-.5)+1e-12<margin:return
+    side="UP" if prob>.5 else "DOWN"
+    r.update(status="locked",slug=c.slug,contract=asdict(c),at=now,seconds=elapsed,
+             side=side,initial_probability=prob if side=="UP" else 1-prob,initial_up=prob,forecast_version=OPEN_VERSION)
 
 def ingest_openings(s,records):
     o=opening_state(state(s));changed=False
@@ -356,6 +363,10 @@ class FastOverlay:
             event=(ov.get("spot_event"),ov["spot"])
             if event!=self.fast_event:
                 self.fast_rows.append((now,ov["spot"]));self.fast_event=event
+        # Opening prediction measures the forecast only, before execution gates
+        # mask the trading overlay during a quote outage.
+        opening_forecast=copy.deepcopy(ov)
+        ov["opening_up"]=opening_forecast.get("up")
         if not b or b.source!="stream" or b.exchange_ts is None or not 0<=now-b.exchange_ts<=8 or not b.fresh(now,8):
             ov.update(up=None,down=None,status="Waiting for verified streamed market")
         else:
@@ -368,7 +379,7 @@ class FastOverlay:
             point=[int(now),ov.get("spot"),ov.get("up"),ov.get("contract_up_mid")]
             if not self.series or point[0]>self.series[-1][0]:self.series.append(point)
             self.series=self.series[-901:]
-        self.capture_opening(c,ov,now)
+        self.capture_opening(c,opening_forecast,now)
         return ov
     def run(self):
         global _latest,_seq
@@ -382,5 +393,15 @@ class FastOverlay:
                 opening_live=next((r for r in self.opening_records() if r["start"]==int(self.clock()//900)*900),None)
                 _latest.update(overlay=ov,series=series,opening_live=opening_live);_lock.notify_all()
             self.stop_event.wait(.10)
-    def start(self):self.thread.start()
+    def start(self):
+        # The committed opening ledger is published before starting this thread.
+        # Restore the decision after a restart; never let a new local forecast
+        # replace a previously locked/missed opening for the same window.
+        with _lock:
+            saved=copy.deepcopy((_latest or {}).get("opening",{}))
+        with self.opening_lock:
+            for r in (*saved.get("pending",{}).values(),saved.get("latest")):
+                if r and r.get("status") in ("locked","missed","won","lost"):
+                    self.openings[str(r["start"])]=r
+        self.thread.start()
     def stop(self):self.stop_event.set();self.thread.join(timeout=2)
