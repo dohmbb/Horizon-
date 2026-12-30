@@ -4,7 +4,7 @@ No authenticated API, contract prices excluded from probability inputs.
 from collections import deque
 from dataclasses import asdict
 from statistics import median, NormalDist
-from . import manual_scalper
+from . import manual_scalper, candle_pattern
 import math, time, copy, threading
 
 NAMES=("Quant","Profit Scalper")
@@ -25,6 +25,7 @@ def state(s):
     return s.setdefault("duo",dict(models={n:account() for n in NAMES},overlay={},series=[],evaluation={},scores={},version="duo-experimental-v1"))
 
 def enable_manual(s):
+    state(s)["models"].setdefault(candle_pattern.NAME, account())
     return state(s)["models"].setdefault(manual_scalper.NAME, account())
 
 def opening_state(d):
@@ -237,6 +238,8 @@ def tick(s,c,b,overlay,now,events=None,latency=None,history=()):
     for name,v in d["models"].items():
         if name==manual_scalper.NAME:
             manual_scalper.tick(v,c,b,overlay,now,events,latency,history,arrival_quote,complete);continue
+        if name==candle_pattern.NAME:
+            candle_pattern.tick(v,c,b,overlay,now,events,latency,history,arrival_quote,complete,fresh);continue
         p=v["positions"][0] if v["positions"] else None
         if p:
             if p["contract"]["slug"]!=c.slug or not fresh(b,now) or b.source!="stream":
@@ -394,6 +397,7 @@ class FastOverlay:
                 ov["status"]="Spot estimate current; venue quote aged, bots paused"
         if self.slug!=c.slug:self.series=[];self.candles=[];self.slug=c.slug
         if ov.get("spot") is not None:record_spot_candle(self.candles,now,ov["spot"])
+        ov["candle_signal"]=candle_pattern.signal(self.candles,now)
         if ov.get("spot") is not None or ov.get("contract_up_mid") is not None:
             point=[int(now),ov.get("spot"),ov.get("up"),ov.get("contract_up_mid")]
             if not self.series or point[0]>self.series[-1][0]:self.series.append(point)
