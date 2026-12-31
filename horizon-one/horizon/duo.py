@@ -76,12 +76,35 @@ def ingest_openings(s,records):
         else:o["pending"][r["slug"]]=r
     return changed
 
+def check_opening_rollover(d,current,now):
+    """The next verified 15m strike uses the same BRTI boundary average.
+    Display a provisional price result; official settlement alone updates scores.
+    """
+    if not current or not current.start<=now<current.end or current.end-current.start!=900:return False
+    if not math.isfinite(current.strike) or current.strike<=0:return False
+    changed=False
+    for r in opening_state(d)["pending"].values():
+        old=r["contract"]
+        if old["end"]!=current.start or old["end"]-old["start"]!=900:continue
+        outcome="UP" if current.strike>=old["strike"] else "DOWN"
+        check=dict(outcome=outcome,correct=r["side"]==outcome,price=current.strike,source="next official price to beat")
+        if r.get("price_check")!=check:r["price_check"]=check;changed=True
+    return changed
+
+def settlement_retry_delay(c,now,opening_pending,error):
+    # Fast retries around the boundary; back off for rate limits and old windows.
+    if getattr(error,"status",None)==429:return 15
+    return 2 if opening_pending and 0<=now-c.end<60 else 15
+
+def settlement_priority(c,now,opening_pending):
+    return (not (opening_pending and 0<=now-c.end<60),c.end,c.slug)
+
 def resolve_opening(d,c,outcome,now):
     o=opening_state(d);r=o["pending"].pop(c.slug,None)
     if r is None:return
     won=(r["side"]=="UP")==bool(outcome);o["wins"]+=int(won);o["losses"]+=int(not won)
     r={**r,"status":"won" if won else "lost","outcome":"UP" if outcome else "DOWN","resolved_at":now}
-    o["recent"]=(o["recent"]+[r])[-20:]
+    o["recent"]=sorted(o["recent"]+[r],key=lambda x:x["start"])[-20:]
     if o["latest"] and o["latest"].get("slug")==c.slug:o["latest"]=r
 
 def risk_meter(price,sigma,remaining):

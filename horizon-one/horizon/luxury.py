@@ -969,6 +969,7 @@ def run(store):
                     opening_changed=duo.ingest_openings(s,fast_overlay.opening_records())
                     before_duo=[(v["cash"],len(v["positions"]),repr(v.get("pending")),repr([p.get("exit_order") for p in v["positions"]])) for v in duo.state(s)["models"].values()]
                     current=contracts[900];dbk=books.get(current.slug) if current else None
+                    opening_changed=duo.check_opening_rollover(duo.state(s),current,now) or opening_changed
                     view=duo.latest(now) or {};overlay=view.get("overlay",{})
                     timing=latency_calibration.estimate(now,streams[900].latency_snapshot())
                     now=time.time()
@@ -997,9 +998,15 @@ def run(store):
                         try:
                             outcome=future.result();resolve(s,held[slug],outcome,now,closed)
                             luxury_forward.resolve(s,held[slug],outcome,now,closed);retry.pop(slug,None)
-                            if duo_only:duo.resolve(s,held[slug],outcome,now,closed)
-                        except Exception as ex:retry[slug]=now+15;errors["settlement "+slug]=type(ex).__name__
-                for slug,c in held.items():
+                            if duo_only:
+                                duo.resolve(s,held[slug],outcome,now,closed);duo_changed=True
+                        except Exception as ex:
+                            opening_pending=duo_only and slug in duo.opening_state(duo.state(s))["pending"]
+                            retry[slug]=now+(duo.settlement_retry_delay(held[slug],now,opening_pending,ex) if duo_only and slug in held else 15)
+                            errors["settlement "+slug]=type(ex).__name__
+                pending_openings=duo.opening_state(duo.state(s))["pending"] if duo_only else {}
+                candidates=sorted(held.items(),key=lambda item:duo.settlement_priority(item[1],now,item[0] in pending_openings)) if duo_only else held.items()
+                for slug,c in candidates:
                     if now>=c.end and slug not in resolutions and now>=retry.get(slug,0) and len(resolutions)<2:
                         resolutions[slug]=pool.submit(settlement,c,now)
                 # Freeze the runner estimate at each order decision, using measured

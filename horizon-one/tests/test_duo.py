@@ -165,6 +165,42 @@ class DuoTests(unittest.TestCase):
         self.assertEqual(o["recent"][-1]["status"],"won")
         resolve(s,self.c,1,902)
         self.assertEqual(o["wins"],1)
+    def test_rollover_price_check_is_fast_and_does_not_change_official_score(self):
+        from horizon.duo import check_opening_rollover
+        s={};records={}
+        opening_capture(records,self.c,self.opening_overlay(.62,4),4)
+        ingest_openings(s,records.values());d=state(s);o=opening_state(d)
+        next_c=Contract("next",900,1800,100.,True)
+        self.assertFalse(check_opening_rollover(d,next_c,899))
+        self.assertTrue(check_opening_rollover(d,next_c,901))
+        self.assertEqual(o["pending"]["test"]["price_check"]["outcome"],"UP")
+        self.assertTrue(o["pending"]["test"]["price_check"]["correct"])
+        self.assertFalse(check_opening_rollover(d,next_c,902))
+        self.assertEqual(o["wins"],0)
+        resolve(s,self.c,0,930)
+        self.assertEqual((o["wins"],o["losses"]),(0,1))
+        self.assertEqual(o["recent"][0]["outcome"],"DOWN")
+
+    def test_history_order_uses_window_not_arrival(self):
+        s={};records={}
+        newer=Contract("next",900,1800,100.,True)
+        opening_capture(records,self.c,self.opening_overlay(.62,4),4)
+        opening_capture(records,newer,self.opening_overlay(.38,904,"next"),904)
+        ingest_openings(s,records.values())
+        resolve(s,newer,0,1801)
+        resolve(s,self.c,1,1802)
+        self.assertEqual([x["start"] for x in opening_state(state(s))["recent"]],[0,900])
+
+    def test_recent_opening_retries_and_prioritization(self):
+        from horizon.duo import settlement_retry_delay, settlement_priority
+        from horizon.feeds import SettlementUnavailable
+        err=SettlementUnavailable("not ready",404)
+        older=Contract("old",-900,0,100.,True)
+        self.assertEqual(settlement_retry_delay(self.c,901,True,err),2)
+        self.assertEqual(settlement_retry_delay(self.c,901,True,SettlementUnavailable("rate limit",429)),15)
+        self.assertEqual(settlement_retry_delay(self.c,970,True,err),15)
+        self.assertLess(settlement_priority(self.c,901,True),settlement_priority(older,901,True))
+
     def test_opening_missed_not_backfilled_and_no_midwindow_start(self):
         records={};opening_capture(records,None,{},2)
         opening_capture(records,self.c,self.opening_overlay(.90,61),61)
