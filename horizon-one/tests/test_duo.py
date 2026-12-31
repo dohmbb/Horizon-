@@ -193,6 +193,57 @@ class DuoTests(unittest.TestCase):
         self.assertEqual(records["0"]["side"],"DOWN")
         opening_capture(records,self.c,self.opening_overlay(.9,59),59)
         self.assertEqual(records["0"]["side"],"DOWN")
+    def test_opening_wait_reason_and_tentative_direction(self):
+        records={}
+        opening_capture(records,None,{},1)
+        self.assertIn("verified current-window",records["0"]["reason"])
+        opening_capture(records,self.c,self.opening_overlay(.51,4),4)
+        self.assertEqual(records["0"]["candidate_side"],"UP")
+        self.assertEqual(records["0"]["status"],"waiting")
+        self.assertIn("stronger",records["0"]["reason"])
+        opening_capture(records,None,{},61)
+        self.assertEqual(records["0"]["status"],"missed")
+        self.assertNotIn("candidate_side",records["0"])
+
+    def test_opening_recovery_works_without_relaxing_execution(self):
+        import threading
+        clock=[850.];contract=Contract("new",900,1800,100.,True)
+        class Spots:
+            def snapshot(self):return {},{}
+        class Recovery:
+            def snapshot(self,c):
+                t=clock[0]
+                return {"A":Book([(104.99,1000)],[(105.01,1000)],t,.01,None,"rest",.1)},{}
+        class Market:
+            lock=threading.Lock()
+            contract=None
+            def snapshot(self,c):return None,"market unavailable"
+        market=Market()
+        fast=FastOverlay(Spots(),market,clock=lambda:clock[0],spot_recovery=Recovery())
+        for t in range(850,931):
+            clock[0]=float(t)
+            if t>=900:market.contract=contract
+            ov=fast.step()
+            if t==929:
+                self.assertEqual(fast.opening_records()[0]["status"],"waiting")
+                self.assertIn("30s",fast.opening_records()[0]["reason"])
+        self.assertIsNone(ov["up"])
+        self.assertIsNotNone(ov["opening_up"])
+        r=fast.opening_records()[0]
+        self.assertEqual((r["status"],r["side"],r["seconds"]),("locked","UP",30))
+        self.assertIn("HTTP-age verified REST",r["source"])
+        self.assertEqual(ov["opening_venues"],1)
+
+    def test_receipt_only_or_stale_rest_is_not_opening_evidence(self):
+        from horizon.duo import opening_observed_at
+        b=Book([(99,1)],[(101,1)],10,.01,None,"rest",None)
+        self.assertIsNone(opening_observed_at(b,10))
+        b.cache_age=1.5
+        self.assertEqual(opening_observed_at(b,10),8.5)
+        self.assertIsNone(opening_observed_at(b,11))
+        b.exchange_ts=1.
+        self.assertIsNone(opening_observed_at(b,10))
+
     def test_opening_restores_committed_direction_after_restart(self):
         from unittest.mock import patch
         from horizon import duo

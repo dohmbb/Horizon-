@@ -13,7 +13,7 @@ MIN_GROSS=10.
 MAX_SPEND=12.50
 MAX_AGE=2.
 OPEN_SECONDS=60.
-OPEN_VERSION='opening-v2'
+OPEN_VERSION='opening-v3'
 CDF=NormalDist().cdf
 
 def account():
@@ -37,26 +37,35 @@ def opening_capture(records,c,ov,now):
     for key in list(records):
         r=records[key]
         if r["status"]=="waiting" and now>=r["start"]+OPEN_SECONDS:
-            r["status"]="missed"
+            r["status"]="missed";r.pop("candidate_side",None);r.pop("candidate_probability",None)
     key=str(start)
     if 0<=now-start<OPEN_SECONDS and key not in records:
         records[key]=dict(start=start,status="waiting")
     r=records.get(key)
-    if not r or r["status"]!="waiting" or not c or c.start!=start:return
+    if not r or r["status"]!="waiting":return
+    r.pop("candidate_side",None);r.pop("candidate_probability",None)
+    r["reason"]="Waiting for verified current-window market and price to beat"
+    if not c or c.start!=start:return
+    r["reason"]=ov.get("status","Waiting for fresh spot forecast")
     prob=ov.get("up")
+    event=ov.get("spot_event")
     if (not isinstance(prob,(float,int)) or isinstance(prob,bool) or not 0<=prob<=1 or ov.get("slug")!=c.slug
-            or not 0<=now-ov.get("spot_event",-1)<=MAX_AGE):return
-    # Never use Polymarket price or quote freshness as a directional veto.
-    # Accept stronger spot signals earlier; relax toward the end of the minute.
-    # Raw and smoothed estimates should agree, so a transient crossing cannot
-    # immediately lock the opposite direction. This is experimental, not calibrated.
+            or not isinstance(event,(float,int)) or not 0<=now-event<=MAX_AGE):return
     raw=ov.get("raw_up",prob)
     elapsed=now-start
     margin=.025 if elapsed<20 else .015 if elapsed<40 else .005 if elapsed<55 else 0.
-    if not isinstance(raw,(float,int)) or not 0<=raw<=1 or prob==.5 or (raw-.5)*(prob-.5)<=0 or abs(prob-.5)+1e-12<margin:return
+    if prob!=.5:
+        r.update(candidate_side="UP" if prob>.5 else "DOWN",candidate_probability=max(prob,1-prob))
+    if not isinstance(raw,(float,int)) or not 0<=raw<=1:
+        r["reason"]="Waiting for valid raw estimate";return
+    if prob==.5 or (raw-.5)*(prob-.5)<=0:
+        r["reason"]="Spot estimates disagree or are neutral";return
+    if abs(prob-.5)+1e-12<margin:
+        r["reason"]="Waiting for stronger directional signal";return
     side="UP" if prob>.5 else "DOWN"
     r.update(status="locked",slug=c.slug,contract=asdict(c),at=now,seconds=elapsed,
-             side=side,initial_probability=prob if side=="UP" else 1-prob,initial_up=prob,forecast_version=OPEN_VERSION)
+             side=side,initial_probability=prob if side=="UP" else 1-prob,initial_up=prob,forecast_version=OPEN_VERSION,
+             source=ov.get("opening_source","multi-venue spot"),reason="Locked until settlement")
 
 def ingest_openings(s,records):
     o=opening_state(state(s));changed=False
@@ -94,16 +103,29 @@ def risk_meter(price,sigma,remaining):
 def fresh(book,now):
     return book is not None and book.exchange_ts is not None and 0<=now-book.exchange_ts<=MAX_AGE and book.fresh(now,MAX_AGE)
 
+def opening_observed_at(book,now):
+    """Forecast-only observation time: dated exchange event, or explicitly
+    validated uncached HTTP response age. Never used as an execution timestamp."""
+    if fresh(book,now):return book.exchange_ts
+    if book and book.source=="rest" and book.exchange_ts is None and book.cache_age is not None and book.fresh(now,MAX_AGE):
+        observed=book.received-book.cache_age
+        if 0<=now-observed<=MAX_AGE:return observed
+    return None
+
 class Estimator:
     """Independent spot-only causal estimator; not empirically calibrated."""
-    def __init__(self):
+    def __init__(self,min_venues=2,opening_only=False):
+        self.min_venues=min_venues;self.opening_only=opening_only
         self.rows=deque(maxlen=3700)
         self.last_events={}
         self.filtered=None
     def observe(self,spots,now):
-        active={name:b for name,b in spots.items() if name!="Polymarket US" and fresh(b,now)}
-        if len(active)<2:return None
-        events={name:b.exchange_ts for name,b in active.items()}
+        active={};events={}
+        for name,b in spots.items():
+            if name=="Polymarket US":continue
+            event=opening_observed_at(b,now) if self.opening_only else b.exchange_ts if fresh(b,now) else None
+            if event is not None:active[name]=b;events[name]=event
+        if len(active)<self.min_venues:return None
         if any(t<self.last_events.get(k,0) for k,t in events.items()):return None
         price=median([b.mid for b in active.values()])
         imbalance=median([b.imbalance for b in active.values()])
@@ -115,7 +137,7 @@ class Estimator:
         return price,imbalance,dispersion,len(active),min(events.values())
     def forecast(self,c,spots,now):
         r=self.observe(spots,now)
-        blank=dict(status="Waiting for two fresh spot books",up=None,down=None,at=now,
+        blank=dict(status="Waiting for fresh spot books" if self.min_venues==1 else "Waiting for two fresh spot books",up=None,down=None,at=now,
                    slug=c.slug,start=c.start,end=c.end,strike=c.strike,method="Stabilized uncalibrated spot proxy; official BRTI average not directly observed")
         if not r or not c.start<=now<c.end:return blank
         price,imbalance,dispersion,count,spot_event=r
@@ -357,9 +379,9 @@ def record_spot_candle(candles, now, price):
         row[7]=max(row[7],now-row[6]);row[6]=now
 
 class FastOverlay:
-    def __init__(self,spot_stream,market_stream,clock=time.time):
+    def __init__(self,spot_stream,market_stream,clock=time.time,spot_recovery=None):
         self.spot_stream=spot_stream;self.market_stream=market_stream;self.clock=clock
-        self.estimator=Estimator();self.stop_event=threading.Event()
+        self.estimator=Estimator();self.opening_estimator=Estimator(min_venues=1,opening_only=True);self.spot_recovery=spot_recovery;self.stop_event=threading.Event()
         self.series=[];self.candles=[];self.slug=None;self.fast_rows=deque(maxlen=100);self.fast_event=None;self.openings={};self.opening_lock=threading.Lock();self.thread=threading.Thread(target=self.run,daemon=True,name="duo-fast-overlay")
     def capture_opening(self,c,ov,now):
         with self.opening_lock:
@@ -370,13 +392,39 @@ class FastOverlay:
     def step(self):
         now=self.clock()
         spots,_=self.spot_stream.snapshot()
+        # Opening-only recovery uses the existing nonblocking REST cache.
+        # HTTP-age-verified REST books are forecast-only, never an execution timestamp.
+        opening_spots=dict(spots)
+        if self.spot_recovery is not None:
+            recovered,_=self.spot_recovery.snapshot(None)
+            for name,b in recovered.items():
+                if name!="Polymarket US" and opening_observed_at(b,now) is not None and opening_observed_at(opening_spots.get(name),now) is None:
+                    opening_spots[name]=b
         with self.market_stream.lock:c=self.market_stream.contract
         if not c or not c.start<=now<c.end:
-            self.estimator.observe(spots,now);self.series=[];self.candles=[];self.slug=None;self.fast_rows.clear();self.fast_event=None
+            self.estimator.observe(spots,now);self.opening_estimator.observe(opening_spots,now);self.series=[];self.candles=[];self.slug=None;self.fast_rows.clear();self.fast_event=None
             ov=dict(status="Awaiting verified 15-minute market",at=now,up=None,down=None)
             self.capture_opening(None,ov,now);return ov
-        b,_=self.market_stream.snapshot(c)
         ov=self.estimator.forecast(c,spots,now)
+        fallback=self.opening_estimator.forecast(c,opening_spots,now)
+        opening_forecast=copy.deepcopy(ov)
+        available=sum(name!="Polymarket US" and opening_observed_at(b,now) is not None for name,b in opening_spots.items())
+        if ov.get("up") is None:
+            if fallback.get("up") is not None and (fallback.get("venues",0)>=2 or now-c.start>=30):
+                opening_forecast={**fallback,"opening_source":("recovered multi-venue spot fallback" if fallback["venues"]>=2 else "single-venue spot fallback")+(" · HTTP-age verified REST" if any(b.source=="rest" and opening_observed_at(b,now) is not None for b in opening_spots.values()) else "")}
+            elif available==1 and now-c.start<30:
+                opening_forecast["status"]="One fresh spot venue; fallback available after 30s"
+            elif not available:
+                opening_forecast["status"]="No fresh verified BTC spot books"
+            else:
+                opening_forecast["status"]=fallback.get("status","Warming up spot forecast")
+        self.capture_opening(c,opening_forecast,now)
+        ov["opening_up"]=opening_forecast.get("up")
+        ov["opening_spot_event"]=opening_forecast.get("spot_event")
+        ov["opening_source"]=opening_forecast.get("opening_source","multi-venue spot")
+        ov["opening_status"]=opening_forecast.get("status")
+        ov["opening_venues"]=available
+        b,_=self.market_stream.snapshot(c)
         if self.slug!=c.slug:
             self.fast_rows.clear();self.fast_event=None
         if ov.get("spot") is not None:
@@ -384,10 +432,6 @@ class FastOverlay:
             event=(ov.get("spot_event"),ov["spot"])
             if event!=self.fast_event:
                 self.fast_rows.append((now,ov["spot"]));self.fast_event=event
-        # Opening prediction measures the forecast only, before execution gates
-        # mask the trading overlay during a quote outage.
-        opening_forecast=copy.deepcopy(ov)
-        ov["opening_up"]=opening_forecast.get("up")
         if not b or b.source!="stream" or b.exchange_ts is None or not 0<=now-b.exchange_ts<=8 or not b.fresh(now,8):
             ov.update(up=None,down=None,status="Waiting for verified streamed market")
         else:
@@ -402,7 +446,6 @@ class FastOverlay:
             point=[int(now),ov.get("spot"),ov.get("up"),ov.get("contract_up_mid")]
             if not self.series or point[0]>self.series[-1][0]:self.series.append(point)
             self.series=self.series[-901:]
-        self.capture_opening(c,opening_forecast,now)
         return ov
     def run(self):
         global _latest,_seq

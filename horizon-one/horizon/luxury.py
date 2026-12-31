@@ -901,7 +901,7 @@ def run(store):
     recovery={h:FeedRecovery(streams[h],spots,wake,market_only=(h==900)) for h in streams}
     contracts={h:None for h in streams};due={h:0 for h in streams};missing_since={h:None for h in streams};lookups={};resolutions={};retry={};last_saved=0.;discovery_errors={}
     if runner:runner.start()
-    fast_overlay=duo.FastOverlay(spots,streams[900]) if duo_only else None
+    fast_overlay=duo.FastOverlay(spots,streams[900],spot_recovery=recovery[3600]) if duo_only else None
     if fast_overlay:
         duo.enable_manual(s);duo.publish(s,committed=True);fast_overlay.start()
     maintenance=luxury_retention.Maintenance(store.pg,snapshot) if store.pg else None
