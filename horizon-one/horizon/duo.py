@@ -369,7 +369,7 @@ def publish(s,committed=False):
         d=state(s)
         if _latest is None:_latest={"overlay":{},"series":[]}
         if committed:
-            _latest.update(models=copy.deepcopy(d["models"]),scores=copy.deepcopy(d.get("scores",{})),opening=copy.deepcopy(opening_state(d)))
+            _latest.update(models=copy.deepcopy(d["models"]),scores=copy.deepcopy(d.get("scores",{})),opening=copy.deepcopy(opening_state(d)),streak_tracker=copy.deepcopy(d.get("streak_tracker",{})))
         _lock.notify_all()
 
 def latest(now,after=None):
@@ -378,7 +378,7 @@ def latest(now,after=None):
         if _latest is None:return None
         view={"overlay":copy.deepcopy(_latest.get("overlay",{})),"series":copy.deepcopy(_latest.get("series",[])),
               "spot_candles":copy.deepcopy(_latest.get("spot_candles",[])),"candle_seconds":CANDLE_SECONDS,
-              "sequence":_seq,"models":{},"scores":copy.deepcopy(_latest.get("scores",{})),"opening":copy.deepcopy(_latest.get("opening",{})),"opening_live":copy.deepcopy(_latest.get("opening_live"))}
+              "sequence":_seq,"models":{},"scores":copy.deepcopy(_latest.get("scores",{})),"opening":copy.deepcopy(_latest.get("opening",{})),"opening_live":copy.deepcopy(_latest.get("opening_live")), "streak_tracker":copy.deepcopy(_latest.get("streak_tracker",{}))}
         for name,v in _latest.get("models",{}).items():
             view["models"][name]={k:copy.deepcopy(v.get(k)) for k in ("cash","equity","realized","fees","wins","losses","reason","positions","attempts","full","partial","missed","unobservable","protected_profit","delay_ms","reference","estimated_resale_win_rate","sample_n","mean_return")}
             view["models"][name]["trades"]=copy.deepcopy(v.get("trades",[])[-4:])
@@ -494,3 +494,4 @@ class FastOverlay:
                     self.openings[str(r["start"])]=r
         self.thread.start()
     def stop(self):self.stop_event.set();self.thread.join(timeout=2)
+

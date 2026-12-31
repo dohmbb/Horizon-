@@ -146,6 +146,8 @@ class Store:
                     self.db.execute("CREATE TABLE IF NOT EXISTS luxury_observation_v1 (slug TEXT NOT NULL, event_ts DOUBLE PRECISION NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(slug,event_ts))")
                     self.db.execute("CREATE TABLE IF NOT EXISTS luxury_closed_v1 (event_id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
                     self.db.execute("CREATE TABLE IF NOT EXISTS "+LEASE_TABLE+" (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, expires DOUBLE PRECISION NOT NULL)")
+                self.db.execute("CREATE TABLE IF NOT EXISTS duo_streak_events_v1 (event_id TEXT PRIMARY KEY, recorded_at DOUBLE PRECISION NOT NULL, payload TEXT NOT NULL)")
+                self.db.execute("CREATE INDEX IF NOT EXISTS duo_streak_events_time_v1 ON duo_streak_events_v1(recorded_at,event_id)")
                 # Additive retention schema migration; no trade or account rows changed.
                 if pg:
                     self.db.execute("ALTER TABLE luxury_observation_v1 ADD COLUMN IF NOT EXISTS retention_kind TEXT NOT NULL DEFAULT 'legacy'")
@@ -192,7 +194,7 @@ class Store:
         # CAS protects against a legacy writer that briefly acquired the old
         # session lock during a rolling upgrade, or an ambiguous commit.
         return hashlib.md5(payload.encode()).hexdigest() if self.pg else payload
-    def save(self,s,observations=(),closed=()):
+    def save(self,s,observations=(),closed=(),streak_events=()):
         if not self.loaded:raise ValueError("Load the committed Luxury ledger before saving")
         payload=json.dumps(s,allow_nan=False)
         if not self.begin(block=True):raise OSError("Luxury ledger transaction lock unavailable")
@@ -209,6 +211,8 @@ class Store:
                 self.db.execute("INSERT INTO luxury_observation_v1 (slug,event_ts,payload,retention_kind) VALUES (?,?,?,?) ON CONFLICT DO NOTHING",(slug,ts,json.dumps(p,allow_nan=False),p.get("_retention_kind","minute")))
             for key,p in closed:
                 self.db.execute("INSERT INTO luxury_closed_v1 VALUES (?,?) ON CONFLICT DO NOTHING",(key,json.dumps(p,allow_nan=False)))
+            for key,p in streak_events:
+                self.db.execute("INSERT INTO duo_streak_events_v1 VALUES (?,?,?) ON CONFLICT DO NOTHING",(key,p["recorded_at"],json.dumps(p,allow_nan=False)))
             self.db.execute("COMMIT")
             self.previous=self.fingerprint(payload)
         except Exception:
@@ -251,6 +255,17 @@ class Store:
             if f.get("mid") is not None and f.get("spread") is not None:
                 minutes.setdefault(minute,dict(mid=f["mid"],event=ts,spread=f["spread"]))
         return minutes
+
+def streak_events_page(path,pg,after=0.,after_id="",limit=200):
+    """Bounded read-only export independent of the in-memory display history."""
+    db=Postgres(pg,initialize=False,schema="horizon_six") if pg else sqlite3.connect(path+".luxury",timeout=2,isolation_level=None)
+    try:
+        if pg:db.execute("SET statement_timeout TO 3000")
+        rows=db.execute("SELECT event_id,recorded_at,payload FROM duo_streak_events_v1 WHERE recorded_at>? OR (recorded_at=? AND event_id>?) ORDER BY recorded_at,event_id LIMIT ?",(after,after,after_id,limit+1)).fetchall()
+        more=len(rows)>limit;rows=rows[:limit]
+        return dict(records=[dict(event_id=k,**json.loads(p)) for k,t,p in rows],has_more=more,
+                    next_cursor=dict(after=rows[-1][1],after_id=rows[-1][0]) if rows else None)
+    finally:db.close()
 
 _SHARED_LOCK=threading.Lock()
 _SHARED_CACHE=None
@@ -890,7 +905,7 @@ def run(store):
         try:return bool(db.execute("SELECT 1 FROM "+LEASE_TABLE+" WHERE id=1 AND owner=? AND expires>"+store.db_now,(store.owner,)).fetchone())
         finally:db.close()
     import os
-    from . import duo
+    from . import duo, streak_tracker
     duo_only=os.getenv("HORIZON_DUO_ONLY","0")=="1"
     runner=None if duo_only else Runner(Control(store.path,store.pg),leader=live_leader)
     s=store.load();s["worker_role"]="leader";s["last_tick"]=0;s["status"]="Starting verified market feeds";s.pop("worker_error",None);publish(s);features=Features()
@@ -902,14 +917,16 @@ def run(store):
     contracts={h:None for h in streams};due={h:0 for h in streams};missing_since={h:None for h in streams};lookups={};resolutions={};retry={};last_saved=0.;discovery_errors={}
     if runner:runner.start()
     fast_overlay=duo.FastOverlay(spots,streams[900],spot_recovery=recovery[3600]) if duo_only else None
+    visible_opening=None
+    published_opening_start=(duo.opening_state(duo.state(s)).get("latest") or {}).get("start") if duo_only else None
     if fast_overlay:
-        duo.enable_manual(s);duo.publish(s,committed=True);fast_overlay.start()
+        duo.enable_manual(s);streak_tracker.state(duo.state(s));duo.publish(s,committed=True);fast_overlay.start()
     maintenance=luxury_retention.Maintenance(store.pg,snapshot) if store.pg else None
     try:
         with ThreadPoolExecutor(max_workers=2) as pool, ThreadPoolExecutor(max_workers=2) as short_discovery, ThreadPoolExecutor(max_workers=2) as hour_discovery:
             discovery_pools={900:short_discovery,3600:hour_discovery};windows={}
             while True:
-                now=time.time();wake.clear();observations=[];closed=[];markets=[];books={};errors={}
+                now=time.time();wake.clear();observations=[];closed=[];streak_events=[];markets=[];books={};errors={}
                 prior_decision=luxury_retention.decision_signature(s);prior_risk=luxury_retention.decision_signature(s,True);prior_trade=luxury_retention.trade_signature(s)
                 for h in streams:
                     c=contracts[h];window=int(now//h)
@@ -1009,6 +1026,10 @@ def run(store):
                 for slug,c in candidates:
                     if now>=c.end and slug not in resolutions and now>=retry.get(slug,0) and len(resolutions)<2:
                         resolutions[slug]=pool.submit(settlement,c,now)
+                if duo_only:
+                    current=contracts[900]
+                    streak_tracker.step(duo.state(s),current,streams[900].audit_snapshot(current),time.time(),streak_events,visible_opening)
+                    duo_changed=duo_changed or bool(streak_events)
                 # Freeze the runner estimate at each order decision, using measured
                 # read-only transport timings; preserve every observed stream event.
                 timing=latency_calibration.estimate(now,[sample for stream in streams.values() for sample in stream.latency_snapshot()])
@@ -1048,8 +1069,13 @@ def run(store):
                 if not observations and not closed and not decision and not risk and not copies and now-last_saved<1:
                     if runner:runner.offer(markets,books,now)
                     wake.wait(.10 if duo_only else 1.);continue
-                store.save(s,observations,closed)
-                if duo_only:duo.publish(s,committed=True)
+                store.save(s,observations,closed,streak_events)
+                if duo_only:
+                    duo.publish(s,committed=True)
+                    opening=duo.opening_state(duo.state(s)).get("latest")
+                    if opening and opening.get("status") in ("locked","missed") and published_opening_start!=opening["start"]:
+                        published_opening_start=opening["start"]
+                        visible_opening=(opening["start"],time.time())
                 if runner:runner.offer(markets,books,now,copies)
                 last_saved=now;publish(s)
                 # Event-driven wake; no unconditional 250ms execution sleep.
@@ -1133,6 +1159,7 @@ def worker(path,pg,sleep=time.sleep):
                     return
     finally:
         store.close()
+
 
 
 

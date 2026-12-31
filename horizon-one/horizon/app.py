@@ -278,6 +278,18 @@ def serve(path,port,postgres_url=None):
                 now=time.time();ov=view.get("overlay",{});fresh=0<=now-ov.get("at",0)<=1 and 0<=now-ov.get("market_event",0)<=8 and 0<=now-ov.get("spot_event",0)<=2 and ov.get("start",0)<=now<ov.get("end",0)
                 if not fresh:view={**view,"overlay":{**ov,"up":None,"down":None,"risk":None,"status":"Waiting for fresh verified market data"}}
                 data=json.dumps({**view,"server_time":now,"server_processing_ms":(time.monotonic()-request_start)*1000},allow_nan=False,separators=(",",":")).encode();ctype="application/json"
+            elif url.path=="/api/horizon/streak-events" and os.getenv("HORIZON_DUO_ONLY","0")=="1":
+                from .luxury import streak_events_page
+                params=parse_qs(url.query)
+                try:
+                    after=float(params.get("after",["0"])[0]);after_id=params.get("after_id",[""])[0]
+                    limit=int(params.get("limit",["200"])[0])
+                    if not math.isfinite(after) or after<0 or len(after_id)>160 or not 1<=limit<=200:raise ValueError()
+                except (ValueError,IndexError):
+                    self.send_error(400,"Invalid archive cursor");return
+                try:data=json.dumps(streak_events_page(path,postgres_url,after,after_id,limit),allow_nan=False,separators=(",",":")).encode()
+                except Exception:self.send_error(503,"Streak archive unavailable");return
+                ctype="application/json"
             elif url.path in ("/legacy","/legacy.html"):
                 data=Path(__file__).with_name("dashboard.html").read_bytes();ctype="text/html"
             elif url.path=="/momentum":
@@ -458,6 +470,7 @@ def main():
                 threading.Thread(target=momentum_worker,args=(pg,),daemon=True,name="momentum-forward-paper").start()
         serve(a.db,a.port,pg)
 if __name__=="__main__":main()
+
 
 
 
