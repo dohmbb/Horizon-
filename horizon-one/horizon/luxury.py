@@ -181,6 +181,15 @@ class Store:
     def decode(row):
         s=json.loads(row[0]) if row else init()
         if s["version"]!=VERSION:raise ValueError("Ledger schema mismatch")
+        import os
+        if os.getenv("HORIZON_DUO_ONLY","0")=="1":
+            from . import duo, streak_tracker
+            # All legacy paper accounts have been retired from this deployment.
+            # Keep the independent opening history and $5 account exactly intact.
+            s["engines"]={}
+            s.pop("ultra_forward",None)
+            streak_tracker.state(duo.state(s))
+            return s
         return migrate_echo(s)
     def read_snapshot(self):
         try:return self.decode(self.db.execute("SELECT payload FROM luxury_state_v1 WHERE id=1").fetchone())
@@ -911,8 +920,9 @@ def run(store):
     s=store.load();s["worker_role"]="leader";s["last_tick"]=0;s["status"]="Starting verified market feeds";s.pop("worker_error",None);publish(s);features=Features()
     wake=threading.Event();spots=SpotStreams(wake);latency_calibration=luxury_latency.Calibration()
     streams={h:MarketStream(wake) for h in (900,3600)}
-    from . import underdog
-    underdog.register_market_stream(streams[900])
+    if not duo_only:
+        from . import underdog
+        underdog.register_market_stream(streams[900])
     recovery={h:FeedRecovery(streams[h],spots,wake,market_only=(h==900)) for h in streams}
     contracts={h:None for h in streams};due={h:0 for h in streams};missing_since={h:None for h in streams};lookups={};resolutions={};retry={};last_saved=0.;discovery_errors={}
     if runner:runner.start()
@@ -920,7 +930,7 @@ def run(store):
     visible_opening=None
     published_opening_start=(duo.opening_state(duo.state(s)).get("latest") or {}).get("start") if duo_only else None
     if fast_overlay:
-        duo.enable_manual(s);streak_tracker.state(duo.state(s));duo.publish(s,committed=True);fast_overlay.start()
+        streak_tracker.state(duo.state(s));duo.publish(s,committed=True);fast_overlay.start()
     maintenance=luxury_retention.Maintenance(store.pg,snapshot) if store.pg else None
     try:
         with ThreadPoolExecutor(max_workers=2) as pool, ThreadPoolExecutor(max_workers=2) as short_discovery, ThreadPoolExecutor(max_workers=2) as hour_discovery:
@@ -999,7 +1009,7 @@ def run(store):
                     duo_changed=opening_changed or before_duo!=[(v["cash"],len(v["positions"]),repr(v.get("pending")),repr([p.get("exit_order") for p in v["positions"]])) for v in duo.state(s)["models"].values()]
                 for h in list(s["markets"]):
                     if s["markets"][h]["slug"] not in books:s["markets"].pop(h)
-                held={p["contract"]["slug"]:Contract(**p["contract"]) for v in list(s["engines"].values())+luxury_forward.accounts(s) for p in v["positions"]}
+                held={} if duo_only else {p["contract"]["slug"]:Contract(**p["contract"]) for v in list(s["engines"].values())+luxury_forward.accounts(s) for p in v["positions"]}
                 if duo_only:
                     held.update({p["contract"]["slug"]:Contract(**p["contract"]) for v in duo.state(s)["models"].values() for p in v["positions"]})
                     held.update({slug:Contract(**r["contract"]) for slug,r in duo.state(s).get("evaluation",{}).items()})
@@ -1013,10 +1023,13 @@ def run(store):
                     if future.done():
                         del resolutions[slug]
                         try:
-                            outcome=future.result();resolve(s,held[slug],outcome,now,closed)
-                            luxury_forward.resolve(s,held[slug],outcome,now,closed);retry.pop(slug,None)
+                            outcome=future.result()
                             if duo_only:
                                 duo.resolve(s,held[slug],outcome,now,closed);duo_changed=True
+                            else:
+                                resolve(s,held[slug],outcome,now,closed)
+                                luxury_forward.resolve(s,held[slug],outcome,now,closed)
+                            retry.pop(slug,None)
                         except Exception as ex:
                             opening_pending=duo_only and slug in duo.opening_state(duo.state(s))["pending"]
                             retry[slug]=now+(duo.settlement_retry_delay(held[slug],now,opening_pending,ex) if duo_only and slug in held else 15)
@@ -1035,11 +1048,10 @@ def run(store):
                 timing=latency_calibration.estimate(now,[sample for stream in streams.values() for sample in stream.latency_snapshot()])
                 audit_history={c.slug:streams[h].audit_snapshot(c) for h,c in contracts.items() if c}
                 s["runner_latency"]=timing
-                before_copy=luxury_match.before(s)
                 if duo_only:
-                    _strategy_tick(s,markets,books,now,closed,retired_models=frozenset(s["engines"]))
                     copies=[]
                 else:
+                    before_copy=luxury_match.before(s)
                     tick(s,markets,books,now,closed,calibration=timing,audit_history=audit_history)
                     copies=paper_entries(s,before_copy,books,now)+paper_exits(closed,books,now)
                     luxury_forward.tick(s,markets,books,now,closed)
@@ -1066,6 +1078,8 @@ def run(store):
                        **({"spot_books":{k:asdict(v) for k,v in src.items() if k!="Polymarket US"}} if decision or trade else {})))
                     for c,b,f,src in observations if decision or trade or f.get("minute_event")==b.exchange_ts
                 ],decision,trade)
+                if duo_only:
+                    observations=[(slug,ts,{**{k:v for k,v in p.items() if k!="spot_books"},"_retention_kind":"minute"}) for slug,ts,p in observations if p.get("features",{}).get("minute_event")==ts]
                 if not observations and not closed and not decision and not risk and not copies and now-last_saved<1:
                     if runner:runner.offer(markets,books,now)
                     wake.wait(.10 if duo_only else 1.);continue
