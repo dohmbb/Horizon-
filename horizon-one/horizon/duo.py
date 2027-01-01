@@ -378,6 +378,11 @@ def publish(s,committed=False):
             _latest.update(models=copy.deepcopy(d["models"]),scores=copy.deepcopy(d.get("scores",{})),opening=copy.deepcopy(opening_state(d)),streak_tracker=copy.deepcopy(d.get("streak_tracker",{})))
         _lock.notify_all()
 
+def opening_snapshot():
+    """Read only committed opening results for the isolated watch alert worker."""
+    with _lock:
+        return copy.deepcopy((_latest or {}).get("opening",{}))
+
 def latest(now,after=None):
     with _lock:
         if after is not None:_lock.wait_for(lambda:_seq>after,timeout=1.)

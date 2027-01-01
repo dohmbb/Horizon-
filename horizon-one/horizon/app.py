@@ -257,6 +257,13 @@ def serve(path,port,postgres_url=None):
     controls=Control(path,postgres_url)
     account_probe=AccountProbe();probe_stop=threading.Event()
     threading.Thread(target=account_probe.run,args=(probe_stop,),daemon=True,name="live-account-readonly").start()
+    watch_alerts=None
+    push_origin=os.getenv("HORIZON_OWNER_ORIGIN","").rstrip("/") or "https://"+os.getenv("RAILWAY_PUBLIC_DOMAIN","horizon-luxury-production-11020f3c.up.railway.app")
+    if os.getenv("HORIZON_DUO_ONLY","0")=="1":
+        from .duo_alerts import Alerts,AlertStore
+        from .duo import opening_snapshot
+        watch_alerts=Alerts(AlertStore(path,postgres_url),opening_snapshot)
+        threading.Thread(target=watch_alerts.run,args=(push_origin,),daemon=True,name="duo-watch-alerts").start()
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             url=urlsplit(self.path)
@@ -266,6 +273,12 @@ def serve(path,port,postgres_url=None):
                 self.send_error(410,"Retired paper bot");return
             if url.path=="/":
                 data=Path(__file__).with_name("duo.html" if os.getenv("HORIZON_DUO_ONLY","0")=="1" else "luxury.html").read_bytes();ctype="text/html"
+            elif watch_alerts is not None and url.path in ("/duo-alerts","/duo-manifest.webmanifest","/duo-push-sw.js"):
+                name,ctype={"/duo-alerts":("duo_alerts.html","text/html; charset=utf-8"),"/duo-manifest.webmanifest":("duo_manifest.webmanifest","application/manifest+json"),"/duo-push-sw.js":("duo_push_sw.js","application/javascript")}[url.path]
+                data=Path(__file__).with_name(name).read_bytes()
+            elif watch_alerts is not None and url.path=="/api/horizon/watch-alerts":
+                try:data=json.dumps(watch_alerts.status(),allow_nan=False).encode();ctype="application/json"
+                except Exception:self.send_error(503,"Watch alerts unavailable");return
             elif url.path=="/underdog":
                 data=Path(__file__).with_name("underdog.html").read_bytes();ctype="text/html; charset=utf-8"
             elif url.path=="/api/horizon/underdog":
@@ -380,6 +393,23 @@ def serve(path,port,postgres_url=None):
         def do_POST(self):
             # Authenticated owner control; order submission is isolated in the leader worker.
             route=urlsplit(self.path).path
+            if watch_alerts is not None and route=="/api/horizon/watch-alerts":
+                if self.headers.get("Origin","")!=push_origin:
+                    self.send_error(403,"Origin denied");return
+                if self.headers.get("Content-Type","").split(";")[0]!="application/json":
+                    self.send_error(415);return
+                try:
+                    length=int(self.headers.get("Content-Length","0"))
+                    if not 0<length<=4096:raise ValueError()
+                    body=json.loads(self.rfile.read(length))
+                    if not isinstance(body,dict):raise ValueError()
+                    status,result=watch_alerts.update(body,push_origin)
+                except (ValueError,TypeError,KeyError):status,result=400,{"error":"Invalid Apple push subscription or request"}
+                except Exception:status,result=503,{"error":"Watch alerts unavailable"}
+                data=json.dumps(result,allow_nan=False).encode()
+                self.send_response(status);self.send_header("Content-Type","application/json")
+                self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(data)))
+                self.end_headers();self.wfile.write(data);return
             if os.getenv("HORIZON_DUO_ONLY","0")=="1":
                 self.send_error(403,"Duo is paper-only during validation");return
             if route not in ("/api/horizon/live-control","/api/horizon/momentum-live"):
