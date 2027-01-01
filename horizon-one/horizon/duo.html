@@ -91,14 +91,85 @@ small{font-size:11px;line-height:1.45}
   .prob{font-size:25px}
 }
 @media(prefers-reduced-motion:reduce){.bar div,.risk-fill{transition:none}}
-</style></head><body><main><header style="flex-wrap:wrap;gap:8px"><h1>HORIZON <span>DUO</span></h1><span class="pill" id="feed">Connecting</span></header>
-<section class="panel"><div class="row"><div><h2>BTC · 15-minute market</h2><small id="window">Awaiting verified market</small></div><div id="count">—</div></div>
+
+/* Midnight palette and optional living-room display. */
+:root{--bg:#050506;--panel:#0b0d0f;--line:#292c30;--ink:#e0e2e4;--sub:#9da0a5;--gold:#d3aa69;--up:#58cc9d;--down:#e57880}
+body{background:var(--bg)}
+header{background:#090b0d;box-shadow:none}
+.panel{box-shadow:none}
+.pill,.probabilities>div,.stats>div,.opening-history span,.scale-control select,.scale-control button,.models .panel{background:#090b0d;border-color:var(--line)}
+.opening{background:#101214}
+.chart{background:#060708;border-color:var(--line)}
+.candle-feed{background:#090b0d}
+.header-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
+#tvMode{font:600 11px/1.4 var(--mono);text-transform:uppercase;color:var(--ink);background:#111315;border:1px solid var(--line);border-radius:3px;cursor:pointer;padding:6px 9px}
+#tvMode[aria-pressed="true"]{color:var(--gold);border-color:var(--gold)}
+#tvMode:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+@media(min-width:850px) and (min-aspect-ratio:4/3){
+  body.tv-mode main{display:grid;max-width:none;width:100%;height:100vh;height:100dvh;min-height:540px;padding:8px;gap:7px;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr) auto;align-items:stretch}
+  body.tv-mode main>header{grid-column:1;grid-row:1;margin:0;padding:6px 12px;min-height:36px}
+  body.tv-mode main>header h1{font-size:clamp(17px,1.7vw,27px)}
+  body.tv-mode main>section{margin:0}
+  body.tv-mode .market-panel{grid-column:1;grid-row:2;display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);grid-template-rows:auto auto auto minmax(0,1fr) auto auto;gap:7px 12px;padding:10px;min-height:0}
+  body.tv-mode .market-head{grid-column:1/-1;grid-row:1;border-bottom:1px solid var(--line);padding-bottom:6px}
+  body.tv-mode .market-head h2{font-size:clamp(14px,1.3vw,22px);margin:0}
+  body.tv-mode #count{font-size:clamp(26px,3vw,54px)}
+  body.tv-mode .quote-stats{grid-column:1;grid-row:2;margin:0;gap:5px}
+  body.tv-mode .quote-stats>div{padding:5px 7px}
+  body.tv-mode .quote-stats b{font-size:clamp(13px,1.5vw,24px)}
+  body.tv-mode .probabilities{grid-column:2;grid-row:2;margin:0;gap:5px}
+  body.tv-mode .probabilities>div{padding:6px 8px}
+  body.tv-mode .prob{font-size:clamp(24px,3.3vw,56px)}
+  body.tv-mode .bar{grid-column:2;grid-row:3;margin:0;align-self:center;height:4px}
+  body.tv-mode .chart-key{grid-column:1;grid-row:3;margin:0;padding:2px 0;border:0;gap:5px 10px}
+  body.tv-mode .chart{grid-column:1;grid-row:4;width:100%;height:100%;min-height:0;margin:0}
+  body.tv-mode .chart-controls{grid-column:1;grid-row:5;display:flex;flex-wrap:wrap;gap:5px 10px;align-items:center}
+  body.tv-mode .chart-controls .scale-control{margin:0}
+  body.tv-mode .chart-controls .scale-control button,body.tv-mode .chart-controls .scale-control select{padding:4px 6px}
+  body.tv-mode #candleStatus{grid-column:1;grid-row:6;padding:0}
+  body.tv-mode .opening{grid-column:2;grid-row:4/7;margin:0;align-self:stretch;padding:9px;min-height:0}
+  body.tv-mode .opening h2{font-size:clamp(13px,1.4vw,20px)}
+  body.tv-mode .opening .stats{grid-template-columns:repeat(2,minmax(0,1fr));margin:6px 0;gap:5px}
+  body.tv-mode .opening .stats>div{padding:5px 7px}
+  body.tv-mode .opening .stats>div:first-child{grid-column:1/-1;border-color:#575044}
+  body.tv-mode #initialGuess{font-size:clamp(23px,3vw,48px)}
+  body.tv-mode #holdChance,body.tv-mode #openingRate{font-size:clamp(15px,1.8vw,28px)}
+  body.tv-mode #lastOpeningResult{margin:5px 0}
+  body.tv-mode #openingHistory{grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;margin:4px 0}
+  body.tv-mode #openingHistory .opening-result{padding:4px}
+  body.tv-mode #openingHistory .opening-result time,body.tv-mode #openingHistory .opening-result small{font-size:clamp(9px,.8vw,14px)}
+  body.tv-mode #openingHistory .opening-result b{font-size:clamp(10px,.95vw,17px)}
+  body.tv-mode #openingCoverage{margin:4px 0 0}
+  body.tv-mode .market-panel>.candle-feed,body.tv-mode .market-panel>.momentum-stats,body.tv-mode .market-panel>.risk-wrap,body.tv-mode #latency,body.tv-mode #status,body.tv-mode .forecast-panel{display:none}
+  body.tv-mode .recovery-panel{grid-column:1;grid-row:3;display:flex;align-items:center;gap:12px;padding:6px 10px;min-height:38px}
+  body.tv-mode .recovery-panel>h2{margin:0;max-width:32%}
+  body.tv-mode #streakNote{display:none}
+  body.tv-mode #streakModels{display:block;margin:0;flex:1}
+  body.tv-mode #streakModels>.panel{display:flex;align-items:center;gap:10px;justify-content:space-between;margin:0;padding:3px 10px;border:0;border-left:2px solid var(--gold);background:#0a0c0d}
+  body.tv-mode #streakModels>.panel>h2{margin:0}
+  body.tv-mode #streakModels>.panel>.equity{font-size:clamp(20px,2vw,32px);margin:0}
+  body.tv-mode #streakModels>.panel>small,body.tv-mode #streakModels>.panel>.notes,body.tv-mode #streakModels>.panel>.ledger{display:none}
+}
+@media(min-width:850px) and (min-aspect-ratio:4/3) and (max-height:680px){
+  body.tv-mode main{min-height:570px;padding:5px;gap:5px}
+  body.tv-mode .market-panel{padding:6px;gap:4px 8px}
+  body.tv-mode .opening{padding:6px}
+  body.tv-mode #initialGuess{font-size:24px}
+  body.tv-mode .opening .stats>div{padding:3px 5px}
+  body.tv-mode .opening .stats small{font-size:10px}
+  body.tv-mode #openingHistory .opening-result{gap:1px;padding:3px}
+  body.tv-mode #openingHistory .opening-result time,body.tv-mode #openingHistory .opening-result small{font-size:9px}
+  body.tv-mode #openingHistory .opening-result b{font-size:10px}
+  body.tv-mode .recovery-panel{padding:4px 8px;min-height:30px}
+}
+</style></head><body><main><header style="flex-wrap:wrap;gap:8px"><h1>HORIZON <span>DUO</span></h1><div class="header-actions"><span class="pill" id="feed">Connecting</span><button id="tvMode" type="button" aria-pressed="false">TV Mode</button></div></header>
+<section class="panel market-panel"><div class="row market-head"><div><h2>BTC · 15-minute market</h2><small id="window">Awaiting verified market</small></div><div id="count">—</div></div>
 <div class="probabilities"><div><small>Smoothed UP · settles UP</small><div class="prob up" id="up">—</div></div><div style="text-align:right"><small>Smoothed DOWN · settles DOWN</small><div class="prob down" id="down">—</div></div></div><div class="bar"><div id="bar"></div><span></span></div>
 <div class="opening"><div class="row"><h2>Opening prediction</h2><span class="pill" id="openingStatus">First 60 seconds</span></div>
 <div class="stats"><div><small>Locked opening decision</small><b class="value" id="initialGuess">—</b><small id="initialTime"></small></div><div><small>Original side · chance to close</small><b class="value" id="holdChance">—</b><small>Smoothed live estimate</small></div><div><small>Opening decision win rate</small><b class="value" id="openingRate">—</b><small id="openingRecord">0 wins · 0 losses</small></div></div><div class="opening-history" id="lastOpeningResult"></div><div class="opening-history" id="openingHistory" aria-label="Recent predictions, oldest to newest"></div><p class="notes muted" id="openingCoverage">No opening guesses recorded yet.</p></div>
-<div class="stats"><div><small>BTC spot proxy (not BRTI)</small><b id="spot">—</b></div><div><small>Official price to beat</small><b id="strike">—</b></div><div><small>Difference</small><b id="difference">—</b></div></div><div class="chart-key"><span><i style="background:linear-gradient(90deg,var(--up) 50%,var(--down) 50%)"></i>BTC spot proxy · 15s OHLC</span><span><i style="background:#83b9ff"></i>UP <b class="contract-value" id="contractUp" style="color:#83b9ff">—</b></span><span><i style="background:var(--down)"></i>DOWN <b class="contract-value" id="contractDown" style="color:var(--down)">—</b></span><span><i class="midline" style="border-color:#a4adbd"></i>50¢</span><span><i class="midline"></i>Price to beat</span></div><label class="scale-control">Fixed BTC price scale <select id="spotScale" aria-label="Fixed BTC dollar range around view center"><option value="50">±$50</option><option value="100">±$100</option><option value="250" selected>±$250</option><option value="500">±$500</option><option value="1000">±$1,000</option><option value="2500">±$2,500</option></select></label><div class="scale-control" aria-label="BTC chart view"><button id="spotFollow" type="button" aria-pressed="true">Follow BTC</button><button id="spotStrike" type="button">Center price to beat</button><button id="spotPanUp" type="button" aria-label="Pan BTC chart up">↑</button><button id="spotPanDown" type="button" aria-label="Pan BTC chart down">↓</button></div><canvas class="chart" id="chart" aria-label="15-second observed Bitcoin spot proxy candlesticks, blue UP contract midpoint, red DOWN contract midpoint, gold line for the official BTC price to beat and independent dotted 50-cent contract reference; fixed USD scale with vertical panning"></canvas><small id="candleStatus">Awaiting observed spot candles</small><div class="candle-feed"><div class="row"><small>CANDLE LIVE FEED</small><small id="candlePhase">Waiting</small></div><div class="signal" id="candleShape">WAITING FOR SPOT DATA</div><small id="candlePressure">Order-book pressure unavailable</small><small id="confirmedPattern" style="display:block;margin-top:6px">Six-pattern setup: waiting</small><div class="action"><b>DO THIS:</b> <span id="candleAction">Wait for fresh data.</span></div></div>
-<div class="stats"><div><small>20s momentum</small><b id="momentum">—</b></div><div><small>Spot order-book pressure</small><b id="imbalance">—</b></div></div><div class="risk-wrap"><div class="row"><small>Large movement risk</small><strong id="riskScore" class="risk-title">— / 10</strong></div><div class="risk-track" role="meter" aria-label="Large movement risk" aria-valuemin="0" aria-valuemax="10" id="riskMeter"><div class="risk-fill" id="riskFill"></div></div><small id="riskDetail">Model estimate of a ±0.05% move within the next minute or before close.</small></div><p class="notes muted" id="latency">Quote freshness unavailable</p><p class="notes muted" id="status">Smoothed independent estimate, not the exchange's contract price. Experimental and uncalibrated.</p></section>
-<section class="panel"><h2>Opening streak recovery · paper only</h2><p class="notes muted" id="streakNote">Waiting for recorded Horizon opening locks</p><div class="models" id="streakModels"></div></section><section class="panel"><h2>Forecast accuracy · official settlement</h2><div id="scores" class="notes muted">No resolved forecasts yet.</div><p class="notes muted">Paper execution uses observed streamed depth and fees; fills are not exchange confirmations. No live orders are enabled in Duo validation mode.</p></section></main>
+<div class="stats quote-stats"><div><small>BTC spot proxy (not BRTI)</small><b id="spot">—</b></div><div><small>Official price to beat</small><b id="strike">—</b></div><div><small>Difference</small><b id="difference">—</b></div></div><div class="chart-key"><span><i style="background:linear-gradient(90deg,var(--up) 50%,var(--down) 50%)"></i>BTC spot proxy · 15s OHLC</span><span><i style="background:#83b9ff"></i>UP <b class="contract-value" id="contractUp" style="color:#83b9ff">—</b></span><span><i style="background:var(--down)"></i>DOWN <b class="contract-value" id="contractDown" style="color:var(--down)">—</b></span><span><i class="midline" style="border-color:#a4adbd"></i>50¢</span><span><i class="midline"></i>Price to beat</span></div><div class="chart-controls"><label class="scale-control">Fixed BTC price scale <select id="spotScale" aria-label="Fixed BTC dollar range around view center"><option value="50">±$50</option><option value="100">±$100</option><option value="250" selected>±$250</option><option value="500">±$500</option><option value="1000">±$1,000</option><option value="2500">±$2,500</option></select></label><div class="scale-control" aria-label="BTC chart view"><button id="spotFollow" type="button" aria-pressed="true">Follow BTC</button><button id="spotStrike" type="button">Center price to beat</button><button id="spotPanUp" type="button" aria-label="Pan BTC chart up">↑</button><button id="spotPanDown" type="button" aria-label="Pan BTC chart down">↓</button></div></div><canvas class="chart" id="chart" aria-label="15-second observed Bitcoin spot proxy candlesticks, blue UP contract midpoint, red DOWN contract midpoint, gold line for the official BTC price to beat and independent dotted 50-cent contract reference; fixed USD scale with vertical panning"></canvas><small id="candleStatus">Awaiting observed spot candles</small><div class="candle-feed"><div class="row"><small>CANDLE LIVE FEED</small><small id="candlePhase">Waiting</small></div><div class="signal" id="candleShape">WAITING FOR SPOT DATA</div><small id="candlePressure">Order-book pressure unavailable</small><small id="confirmedPattern" style="display:block;margin-top:6px">Six-pattern setup: waiting</small><div class="action"><b>DO THIS:</b> <span id="candleAction">Wait for fresh data.</span></div></div>
+<div class="stats momentum-stats"><div><small>20s momentum</small><b id="momentum">—</b></div><div><small>Spot order-book pressure</small><b id="imbalance">—</b></div></div><div class="risk-wrap"><div class="row"><small>Large movement risk</small><strong id="riskScore" class="risk-title">— / 10</strong></div><div class="risk-track" role="meter" aria-label="Large movement risk" aria-valuemin="0" aria-valuemax="10" id="riskMeter"><div class="risk-fill" id="riskFill"></div></div><small id="riskDetail">Model estimate of a ±0.05% move within the next minute or before close.</small></div><p class="notes muted" id="latency">Quote freshness unavailable</p><p class="notes muted" id="status">Smoothed independent estimate, not the exchange's contract price. Experimental and uncalibrated.</p></section>
+<section class="panel recovery-panel"><h2>Opening streak recovery · paper only</h2><p class="notes muted" id="streakNote">Waiting for recorded Horizon opening locks</p><div class="models" id="streakModels"></div></section><section class="panel forecast-panel"><h2>Forecast accuracy · official settlement</h2><div id="scores" class="notes muted">No resolved forecasts yet.</div><p class="notes muted">Paper execution uses observed streamed depth and fees; fills are not exchange confirmations. No live orders are enabled in Duo validation mode.</p></section></main>
 <script>
 const $=id=>document.getElementById(id),money=x=>Number.isFinite(x)?x.toLocaleString('en-US',{style:'currency',currency:'USD'}):'—',pct=x=>Number.isFinite(x)?(x*100).toFixed(1)+'%':'—',fmt=x=>Number.isFinite(x)?x.toFixed(2):'—';let data={},received=0,offset=0,networkMs=0,modelKey="";
 function text(id,x){$(id).textContent=x}
@@ -196,6 +267,25 @@ function renderRisk(o){let r=o.risk,valid=Number.isFinite(r?.score);text('riskSc
 function render(){let o=data.overlay||{};text('up',pct(o.up));text('down',pct(o.down));$('bar').style.width=Number.isFinite(o.up)?(o.up*100)+'%':'0%';text('spot',money(o.spot));text('strike',money(o.strike));text('difference',money(o.difference));text('momentum',fmt(o.momentum)+' $/s');renderOpening(o);renderRisk(o);text('imbalance',pct(o.imbalance));text('window',o.start?new Date(o.start*1000).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'})+' – '+new Date(o.end*1000).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}):'Awaiting verified market');text('status',(o.status||'Waiting')+' · '+(o.method||'Independent spot-based estimate')+' · '+(o.venues||0)+' spot books');text('feed',o.up==null?'Waiting for valid data':data.server_time-o.market_event>2?'Market quote aged':'Live data · experimental');text('latency',Number.isFinite(o.market_event)?'Market quote age: '+Math.max(0,Math.round((data.server_time-o.market_event)*1000))+' ms at server · estimated transport RTT '+Math.round(networkMs)+' ms · '+(o.market_source||'unknown'):'Quote freshness unavailable');draw();renderStreak();let scores=Object.entries(data.scores||{}).map(([k,v])=>(k.endsWith('-v2')?k.slice(0,-3)+'s · stabilized':k+'s · original')+': '+v.n+' outcomes · '+pct(v.correct/v.n)+' directional accuracy · Brier '+fmt(v.brier_sum/v.n)+(v.baseline_n?' · spot-only baseline '+fmt(v.baseline_brier_sum/v.baseline_n):''));text('scores',scores.join(' | ')||'No resolved forecasts yet.')}
 function clock(){let o=data.overlay||{},now=Date.now()/1000+offset;renderCandleFeed(now);if(Math.floor(now/900)!==Math.floor((data.server_time||now)/900)){text('initialGuess','—');$('initialGuess').className='value';text('initialTime','Waiting for verified opening data');text('openingStatus','Analyzing · first 60s');text('holdChance','—');$('holdChance').className='value'}if(o.end){let n=Math.max(0,Math.ceil(o.end-now));text('count',Math.floor(n/60)+':'+String(n%60).padStart(2,'0'))}else text('count','—');if(Date.now()-received>2000||!o.end||now>=o.end||now-(o.at||0)>2||now-(o.market_event||0)>8||now-(o.spot_event||0)>2){text('up','—');text('down','—');text('feed','Awaiting fresh market');$('bar').style.width='0%';renderRisk({})}if(Date.now()-received>2000||!o.end||now>=o.end||now-(o.opening_spot_event||0)>2){text('holdChance','—')}if(Date.now()-received>2000||!o.end||now>=o.end||now-(o.market_event||0)>2){text('contractUp','—');text('contractDown','—')}}
 async function poll(){let delay=0;try{let started=Date.now(),r=await fetch('/api/horizon/duo?after='+(Number.isInteger(data.sequence)?data.sequence:-1),{cache:'no-store',signal:AbortSignal.timeout(7000)});if(!r.ok)throw Error();data=await r.json();received=Date.now();networkMs=Math.max(0,received-started-(data.server_processing_ms||0));offset=data.server_time+networkMs/2000-received/1000;render();clock()}catch(e){delay=500;text('feed','Feed unavailable');text('up','—');text('down','—');$('bar').style.width='0%';text('holdChance','—');text('contractUp','—');text('contractDown','—');renderRisk({})}finally{setTimeout(poll,delay)}}setInterval(clock,150);window.addEventListener('resize',draw);poll();
+</script><script>
+(function(){
+  const button=document.getElementById('tvMode');
+  function setMode(on){
+    document.body.classList.toggle('tv-mode',on);
+    button.setAttribute('aria-pressed',String(on));
+    button.textContent=on?'Exit TV Mode':'TV Mode';
+    const url=new URL(location.href);
+    if(on)url.searchParams.set('tv','1');else url.searchParams.delete('tv');
+    history.replaceState(null,'',url);
+    requestAnimationFrame(()=>window.dispatchEvent(new Event('resize')));
+  }
+  setMode(new URL(location.href).searchParams.get('tv')==='1');
+  button.addEventListener('click',()=>{
+    const on=!document.body.classList.contains('tv-mode');setMode(on);
+    if(on&&document.documentElement.requestFullscreen){document.documentElement.requestFullscreen().catch(()=>{});}
+    else if(!on&&document.fullscreenElement&&document.exitFullscreen){document.exitFullscreen().catch(()=>{});}
+  });
+})();
 </script></body></html>
 
 
