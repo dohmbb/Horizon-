@@ -5,7 +5,7 @@ from collections import deque
 from dataclasses import asdict
 from statistics import median, NormalDist
 from . import manual_scalper, candle_pattern
-import math, time, copy, threading
+import math, time, copy, threading, os
 
 NAMES=("Quant","Profit Scalper")
 BANKROLL=50.
@@ -22,9 +22,15 @@ def account():
                 pending=None,last_entry={}, history=[])
 
 def state(s):
-    return s.setdefault("duo",dict(models={n:account() for n in NAMES},overlay={},series=[],evaluation={},scores={},version="duo-experimental-v1"))
+    d=s.setdefault("duo",dict(models={},overlay={},series=[],evaluation={},scores={},version="duo-experimental-v1"))
+    if os.getenv("HORIZON_DUO_ONLY","0")=="1":
+        d["models"]={}
+    elif not d.get("models"):
+        d["models"]={n:account() for n in NAMES}
+    return d
 
 def enable_manual(s):
+    if os.getenv("HORIZON_DUO_ONLY","0")=="1":return None
     state(s)["models"].setdefault(candle_pattern.NAME, account())
     return state(s)["models"].setdefault(manual_scalper.NAME, account())
 
