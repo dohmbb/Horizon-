@@ -260,6 +260,10 @@ def serve(path,port,postgres_url=None):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             url=urlsplit(self.path)
+            if os.getenv("HORIZON_DUO_ONLY","0")=="1" and url.path in (
+                "/underdog","/api/horizon/underdog","/momentum","/api/horizon/momentum",
+                "/api/horizon/momentum-live","/legacy","/legacy.html"):
+                self.send_error(410,"Retired paper bot");return
             if url.path=="/":
                 data=Path(__file__).with_name("duo.html" if os.getenv("HORIZON_DUO_ONLY","0")=="1" else "luxury.html").read_bytes();ctype="text/html"
             elif url.path=="/underdog":
@@ -463,8 +467,9 @@ def main():
                 threading.Thread(target=research_worker,args=(a.db,pg),daemon=True,name="research15-paper").start()
             from .luxury import worker as luxury_worker
             threading.Thread(target=luxury_worker,args=(a.db,pg),daemon=True,name="luxury-paper").start()
-            from .underdog import worker as underdog_worker
-            threading.Thread(target=underdog_worker,args=(a.db,pg),daemon=True,name="underdog-paper").start()
+            if os.getenv("HORIZON_DUO_ONLY","0")!="1":
+                from .underdog import worker as underdog_worker
+                threading.Thread(target=underdog_worker,args=(a.db,pg),daemon=True,name="underdog-paper").start()
             if pg and os.getenv("HORIZON_DUO_ONLY","0")!="1":
                 from .momentum_forward import worker as momentum_worker
                 threading.Thread(target=momentum_worker,args=(pg,),daemon=True,name="momentum-forward-paper").start()
