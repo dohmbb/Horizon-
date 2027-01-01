@@ -28,9 +28,15 @@ def account(base):
                 minimum_bankroll=65.,required_starting_cash=0.)
 
 def state(d):
-    return d.setdefault("streak_tracker",dict(version=VERSION,accounts={str(b):account(b) for b in BASES},
+    bases=(5,) if os.getenv("HORIZON_DUO_ONLY","0")=="1" else BASES
+    t=d.setdefault("streak_tracker",dict(version=VERSION,accounts={str(b):account(b) for b in bases},
         capture=None,seen={},started_at=None,observed=0,missing=0,locked=0,settled=0,
         result_events={},theta=fee_theta(),baseline=BASELINE))
+    if bases==(5,):
+        # Preserve the existing $5 ledger, including any unsettled paper position.
+        a=t["accounts"].get("5")
+        t["accounts"]={"5":a if a is not None else account(5)}
+    return t
 
 def event(events,key,kind,now,**data):
     events.append((key,dict(kind=kind,recorded_at=now,version=VERSION,**copy.deepcopy(data))))
@@ -254,3 +260,4 @@ def step(d,current,history,now,events,visible):
                     p["exit_book"]=asdict(b);p["exit_legs"]=legs
                     close(a,p,money(g-f),f,now,events,f'{a["base"]}:{p["slug"]}:exit',"Observed 98¢+ bid depth")
     return t
+
